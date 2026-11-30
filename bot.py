@@ -42,7 +42,7 @@ def download_media(url: str, folder: str) -> str:
             "outtmpl": os.path.join(folder, "media.%(ext)s"),
             "quiet": True,
             "noplaylist": True,
-            "format": "best",
+            "format": "best[ext=mp4]/best",
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
@@ -51,12 +51,38 @@ def download_media(url: str, folder: str) -> str:
             return check_size(files[0])
     except TooBig:
         raise
-    except Exception:
-        pass
+    except Exception as e:
+        print("yt-dlp error:", e)
 
     # 2) Photo ke liye page se image nikalo
     r = requests.get(url, headers=HEADERS, timeout=20, allow_redirects=True)
-    html = r.text
+    html = r.text.replace("\\u002F", "/").replace("\\/", "/")
+
+    vids = re.findall(r'https://v\d*\.pinimg\.com/[^"\'\s\\<>]+?\.mp4', html)
+    if not vids:
+        vm = re.search(r'<meta[^>]+property="og:video[^"]*"[^>]+content="([^"]+\.mp4[^"]*)"', html)
+        if vm:
+            vids = [vm.group(1).replace("&amp;", "&")]
+    for vurl in vids[:3]:
+        try:
+            resp = requests.get(vurl, headers=HEADERS, timeout=60, stream=True)
+            if resp.status_code != 200:
+                continue
+            path = os.path.join(folder, "media.mp4")
+            size = 0
+            with open(path, "wb") as f:
+                for chunk in resp.iter_content(65536):
+                    size += len(chunk)
+                    if size > MAX_BYTES:
+                        raise TooBig()
+                    f.write(chunk)
+            return path
+        except TooBig:
+            raise
+        except Exception as e:
+            print("video fallback error:", e)
+            continue
+
     m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
     if not m:
         m = re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', html)
