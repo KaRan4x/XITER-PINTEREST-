@@ -168,7 +168,6 @@ SHAYARI = [
     "Dil ki baat labon tak aate aate ruk gayi,\nshayad woh sunne ke qaabil nahi tha.",
 ]
 
-_seen = deque(maxlen=80)
 
 
 def fetch_reddit_post(subs):
@@ -183,9 +182,9 @@ def fetch_reddit_post(subs):
             if d.get("nsfw") or d.get("spoiler"):
                 continue
             url = d.get("url", "")
-            if not url or url in _seen:
+            if not url or already_sent("url:" + url):
                 continue
-            _seen.append(url)
+            mark_sent("url:" + url)
             return {"title": d.get("title", ""), "url": url, "link": d.get("postLink", ""), "sub": d.get("subreddit", sub)}
         except Exception as e:
             print("meme fetch error:", e)
@@ -207,10 +206,121 @@ def fetch_joke():
         return None
 
 
+
+# ---------- Pinterest search + no-repeat memory ----------
+SENT_FILE = os.environ.get("SENT_FILE", "sent_posts.json")
+SENT_MAX = 3000
+
+
+def _load_sent():
+    try:
+        with open(SENT_FILE) as f:
+            return deque(json.load(f), maxlen=SENT_MAX)
+    except Exception:
+        return deque(maxlen=SENT_MAX)
+
+
+SENT = _load_sent()
+SENT_SET = set(SENT)
+
+
+def already_sent(key: str) -> bool:
+    return key in SENT_SET
+
+
+def mark_sent(key: str):
+    if key in SENT_SET:
+        return
+    if len(SENT) == SENT.maxlen:
+        SENT_SET.discard(SENT[0])
+    SENT.append(key)
+    SENT_SET.add(key)
+    try:
+        with open(SENT_FILE, "w") as f:
+            json.dump(list(SENT), f)
+    except Exception as e:
+        print("sent save error:", e)
+
+
+PIN_QUERIES = [
+    "funny memes", "funny videos", "funny reels", "hindi memes", "desi memes",
+    "funny indian memes", "relatable memes", "funny animals", "funny jokes hindi",
+    "meme templates funny", "funny shorts", "dank memes", "funny whatsapp status",
+]
+
+
+def pinterest_search(query: str):
+    """Pinterest search se pins ki list: [{'id','image'}]. Do tareeke try karta hai."""
+    pins = []
+    # Tareeka 1: internal API
+    try:
+        opts = {"options": {"query": query, "scope": "pins", "rs": "typed"}, "context": {}}
+        r = requests.get(
+            "https://www.pinterest.com/resource/BaseSearchResource/get/",
+            params={"source_url": f"/search/pins/?q={query}", "data": json.dumps(opts)},
+            headers={**HEADERS, "X-Requested-With": "XMLHttpRequest", "X-Pinterest-AppState": "active"},
+            timeout=20,
+        )
+        if r.status_code == 200:
+            for p in r.json().get("resource_response", {}).get("data", {}).get("results", []) or []:
+                pid = str(p.get("id", ""))
+                img = ((p.get("images") or {}).get("orig") or {}).get("url")
+                if pid and img:
+                    pins.append({"id": pid, "image": img})
+    except Exception as e:
+        print("pin api error:", e)
+
+    # Tareeka 2: HTML page se pin ids
+    if not pins:
+        try:
+            r = requests.get("https://www.pinterest.com/search/pins/", params={"q": query}, headers=HEADERS, timeout=20)
+            html = r.text.replace("\\u002F", "/").replace("\\/", "/")
+            for pid in dict.fromkeys(re.findall(r"/pin/(\d{6,})", html)):
+                pins.append({"id": pid, "image": None})
+        except Exception as e:
+            print("pin html error:", e)
+    return pins
+
+
+def fetch_pinterest_post():
+    """Ek naya (pehle na bheja hua) pin chuno. Return: {'id','url','image'} ya None."""
+    for _ in range(3):
+        pins = pinterest_search(random.choice(PIN_QUERIES))
+        random.shuffle(pins)
+        for p in pins[:25]:
+            key = "pin:" + p["id"]
+            if already_sent(key):
+                continue
+            return {"id": p["id"], "url": f"https://www.pinterest.com/pin/{p['id']}/", "image": p["image"], "key": key}
+    return None
+
+
+async def send_pinterest(channel):
+    """Pinterest se funny pin download karke bhejo. True = bhej diya."""
+    p = await asyncio.to_thread(fetch_pinterest_post)
+    if not p:
+        return False
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            path = await asyncio.to_thread(download_media, p["url"], folder)
+            await channel.send(file=discord.File(path))
+            mark_sent(p["key"])
+            return True
+        except TooBig:
+            mark_sent(p["key"])
+            return False
+        except Exception as e:
+            print("pin send error:", e)
+            return False
+
+
 def build_post(kind: str):
     """Returns (embed or None, text or None)."""
     if kind == "shayari":
-        e = discord.Embed(description=f"*{random.choice(SHAYARI)}*", color=0xE91E63)
+        fresh = [s for s in SHAYARI if not already_sent("shayari:" + s)] or SHAYARI
+        s = random.choice(fresh)
+        mark_sent("shayari:" + s)
+        e = discord.Embed(description=f"*{s}*", color=0xE91E63)
         e.set_author(name="Shayari")
         return e, None
 
@@ -236,7 +346,11 @@ def build_post(kind: str):
 
 
 async def post_random(channel, kind=None):
-    kind = kind or random.choice(["meme", "meme", "funny", "joke", "shayari"])
+    kind = kind or random.choice(["pin", "pin", "pin", "meme", "joke", "shayari"])
+    if kind in ("pin", "funny_pin"):
+        if await send_pinterest(channel):
+            return
+        kind = "meme"  # Pinterest na chale to Reddit meme
     embed, text = await asyncio.to_thread(build_post, kind)
     if embed is None and text is None:
         embed, text = await asyncio.to_thread(build_post, "shayari")
@@ -309,11 +423,15 @@ async def meme_cmd(interaction: discord.Interaction):
     await interaction.followup.send(embed=embed) if embed else await interaction.followup.send("Meme nahi mila, dobara try karo.")
 
 
-@bot.tree.command(name="funny", description="Funny post ya joke abhi bhejo")
+@bot.tree.command(name="funny", description="Pinterest se funny post (photo/video) abhi bhejo")
 async def funny_cmd(interaction: discord.Interaction):
-    await interaction.response.defer()
-    embed, _ = await asyncio.to_thread(build_post, random.choice(["funny", "joke"]))
-    await interaction.followup.send(embed=embed) if embed else await interaction.followup.send("Kuch nahi mila, dobara try karo.")
+    await interaction.response.defer(thinking=True)
+    ok = await send_pinterest(interaction.channel)
+    if ok:
+        await interaction.followup.send("Ye lo funny post!")
+    else:
+        embed, _ = await asyncio.to_thread(build_post, "meme")
+        await interaction.followup.send(embed=embed) if embed else await interaction.followup.send("Kuch nahi mila, dobara try karo.")
 
 
 @bot.tree.command(name="shayari", description="Ek shayari abhi bhejo")
