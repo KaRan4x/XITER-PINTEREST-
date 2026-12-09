@@ -3,9 +3,13 @@ import re
 import glob
 import asyncio
 import tempfile
+import json
+import random
+from collections import deque
 
 import discord
 from discord import app_commands
+from discord.ext import tasks
 from aiohttp import web
 import requests
 import yt_dlp
@@ -114,6 +118,131 @@ def download_media(url: str, folder: str) -> str:
     raise ValueError("Media download nahi hua")
 
 
+
+# ================= AUTO POST (meme / funny / shayari) =================
+INTERVAL_MIN = int(os.environ.get("INTERVAL_MIN", "30"))
+CONFIG_FILE = os.environ.get("CONFIG_FILE", "autopost_channels.json")
+
+
+def load_channels() -> list:
+    ids = set()
+    env_id = os.environ.get("CHANNEL_ID", "").strip()
+    if env_id.isdigit():
+        ids.add(int(env_id))
+    try:
+        with open(CONFIG_FILE) as f:
+            ids.update(int(x) for x in json.load(f))
+    except Exception:
+        pass
+    return list(ids)
+
+
+def save_channels(ids: list):
+    try:
+        with open(CONFIG_FILE, "w") as f:
+            json.dump(list(ids), f)
+    except Exception as e:
+        print("save error:", e)
+
+
+AUTOPOST_CHANNELS = set(load_channels())
+
+MEME_SUBS = ["memes", "dankmemes", "IndianDankMemes", "indiameme", "wholesomememes", "me_irl"]
+FUNNY_SUBS = ["funny", "Jokes", "ProgrammerHumor", "IndianMeyMeys", "CleanMemes"]
+
+SHAYARI = [
+    "Tere bina bhi guzaara ho jaata hai,\nbas dil thoda sa aawara ho jaata hai.",
+    "Waqt ki ek aadat achhi hai,\njaisa bhi ho, guzar jaata hai.",
+    "Khwaab wahi sachche hote hain,\njo neend udaa kar aate hain.",
+    "Muskurahat ka kya hai,\nbade se bada gham chhupa leti hai.",
+    "Kuch rishte naam ke mohtaaj nahi hote,\nbas dil se nibhaaye jaate hain.",
+    "Manzil door sahi, raaste apne hain,\nchalte rahe toh sab sapne apne hain.",
+    "Dosti woh nahi jo roz yaad aaye,\ndosti woh hai jo bina kahe samajh jaaye.",
+    "Hum bhi kabhi unke the,\nab apne hi hum aap ke hain.",
+    "Raat lambi hai toh kya,\nsubah ko aana hi padta hai.",
+    "Jo mila usme khush rehna seekh liya,\nwarna khwahishon ka kya, kabhi poori hoti nahi.",
+    "Ishq mein haar ka bhi apna maza hai,\nkoi jeet ke bhi itna khush nahi hota.",
+    "Chai thandi ho gayi intezaar mein,\nwoh aaye bhi toh der se aaye.",
+    "Zindagi ek kitaab hai,\nhar din ek naya panna.",
+    "Yaadon ki ek alag duniya hoti hai,\nwahan har cheez purani par pyari hoti hai.",
+    "Dil ki baat labon tak aate aate ruk gayi,\nshayad woh sunne ke qaabil nahi tha.",
+]
+
+_seen = deque(maxlen=80)
+
+
+def fetch_reddit_post(subs):
+    """meme-api.com se random post. NSFW skip, repeat skip."""
+    for _ in range(6):
+        sub = random.choice(subs)
+        try:
+            r = requests.get(f"https://meme-api.com/gimme/{sub}", headers=HEADERS, timeout=15)
+            if r.status_code != 200:
+                continue
+            d = r.json()
+            if d.get("nsfw") or d.get("spoiler"):
+                continue
+            url = d.get("url", "")
+            if not url or url in _seen:
+                continue
+            _seen.append(url)
+            return {"title": d.get("title", ""), "url": url, "link": d.get("postLink", ""), "sub": d.get("subreddit", sub)}
+        except Exception as e:
+            print("meme fetch error:", e)
+    return None
+
+
+def fetch_joke():
+    try:
+        r = requests.get(
+            "https://v2.jokeapi.dev/joke/Any?blacklistFlags=nsfw,religious,political,racist,sexist,explicit",
+            timeout=15,
+        )
+        d = r.json()
+        if d.get("type") == "single":
+            return d["joke"]
+        return f"{d['setup']}\n\n||{d['delivery']}||"
+    except Exception as e:
+        print("joke fetch error:", e)
+        return None
+
+
+def build_post(kind: str):
+    """Returns (embed or None, text or None)."""
+    if kind == "shayari":
+        e = discord.Embed(description=f"*{random.choice(SHAYARI)}*", color=0xE91E63)
+        e.set_author(name="Shayari")
+        return e, None
+
+    if kind == "joke":
+        j = fetch_joke()
+        if j:
+            e = discord.Embed(description=j, color=0xFFC107)
+            e.set_author(name="Funny Joke")
+            return e, None
+        kind = "funny"
+
+    subs = MEME_SUBS if kind == "meme" else FUNNY_SUBS
+    p = fetch_reddit_post(subs)
+    if not p:
+        return None, None
+    e = discord.Embed(title=p["title"][:250], url=p["link"] or None, color=0x5865F2)
+    if re.search(r"\.(jpe?g|png|gif|webp)(\?|$)", p["url"], re.I):
+        e.set_image(url=p["url"])
+    else:
+        e.description = p["url"]
+    e.set_footer(text=f"r/{p['sub']}")
+    return e, None
+
+
+async def post_random(channel, kind=None):
+    kind = kind or random.choice(["meme", "meme", "funny", "joke", "shayari"])
+    embed, text = await asyncio.to_thread(build_post, kind)
+    if embed is None and text is None:
+        embed, text = await asyncio.to_thread(build_post, "shayari")
+    await channel.send(content=text, embed=embed)
+
+
 class PinBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())
@@ -121,6 +250,8 @@ class PinBot(discord.Client):
 
     async def setup_hook(self):
         await self.tree.sync()
+        autopost.change_interval(minutes=INTERVAL_MIN)
+        autopost.start()
         app = web.Application()
         app.router.add_get("/", lambda request: web.Response(text="Bot chal raha hai"))
         runner = web.AppRunner(app)
@@ -153,6 +284,79 @@ async def pinterest(interaction: discord.Interaction, link: str):
             await interaction.followup.send(
                 "Download nahi ho paya. Link check karo aur dobara try karo."
             )
+
+
+
+@tasks.loop(minutes=30)
+async def autopost():
+    for cid in list(AUTOPOST_CHANNELS):
+        try:
+            ch = bot.get_channel(cid) or await bot.fetch_channel(cid)
+            await post_random(ch)
+        except Exception as e:
+            print("autopost error:", cid, e)
+
+
+@autopost.before_loop
+async def _wait_ready():
+    await bot.wait_until_ready()
+
+
+@bot.tree.command(name="meme", description="Ek meme abhi bhejo")
+async def meme_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    embed, _ = await asyncio.to_thread(build_post, "meme")
+    await interaction.followup.send(embed=embed) if embed else await interaction.followup.send("Meme nahi mila, dobara try karo.")
+
+
+@bot.tree.command(name="funny", description="Funny post ya joke abhi bhejo")
+async def funny_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    embed, _ = await asyncio.to_thread(build_post, random.choice(["funny", "joke"]))
+    await interaction.followup.send(embed=embed) if embed else await interaction.followup.send("Kuch nahi mila, dobara try karo.")
+
+
+@bot.tree.command(name="shayari", description="Ek shayari abhi bhejo")
+async def shayari_cmd(interaction: discord.Interaction):
+    embed, _ = build_post("shayari")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="search", description="Subreddit se meme/funny search karo")
+@app_commands.describe(subreddit="Jaise: memes, IndianDankMemes, ProgrammerHumor")
+async def search_cmd(interaction: discord.Interaction, subreddit: str):
+    await interaction.response.defer()
+    sub = re.sub(r"[^A-Za-z0-9_]", "", subreddit)
+    p = await asyncio.to_thread(fetch_reddit_post, [sub]) if sub else None
+    if not p:
+        await interaction.followup.send("Is subreddit se kuch nahi mila.")
+        return
+    e = discord.Embed(title=p["title"][:250], url=p["link"] or None, color=0x5865F2)
+    e.set_image(url=p["url"])
+    e.set_footer(text=f"r/{p['sub']}")
+    await interaction.followup.send(embed=e)
+
+
+@bot.tree.command(name="autopost_start", description="Is channel mein har 30 min meme/funny/shayari auto-post shuru karo")
+@app_commands.default_permissions(manage_channels=True)
+async def autopost_start(interaction: discord.Interaction):
+    AUTOPOST_CHANNELS.add(interaction.channel_id)
+    save_channels(list(AUTOPOST_CHANNELS))
+    await interaction.response.send_message(
+        f"Auto-post chalu! Ab is channel mein har {INTERVAL_MIN} minute mein meme, funny ya shayari aayegi."
+    )
+    try:
+        await post_random(interaction.channel)
+    except Exception as e:
+        print("first post error:", e)
+
+
+@bot.tree.command(name="autopost_stop", description="Is channel ka auto-post band karo")
+@app_commands.default_permissions(manage_channels=True)
+async def autopost_stop(interaction: discord.Interaction):
+    AUTOPOST_CHANNELS.discard(interaction.channel_id)
+    save_channels(list(AUTOPOST_CHANNELS))
+    await interaction.response.send_message("Auto-post is channel mein band kar diya.")
 
 
 @bot.event
