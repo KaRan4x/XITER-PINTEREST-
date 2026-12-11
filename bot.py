@@ -4,6 +4,8 @@ import glob
 import asyncio
 import tempfile
 import json
+import time
+import math
 import random
 from collections import deque
 
@@ -357,15 +359,374 @@ async def post_random(channel, kind=None):
     await channel.send(content=text, embed=embed)
 
 
+
+# ================= XP / LEVEL SYSTEM =================
+XP_FILE = os.environ.get("XP_FILE", "xp_data.json")
+XP_COOLDOWN = 60          # ek user ko 60 sec mein sirf ek baar XP
+XP_MIN, XP_MAX = 15, 25   # har message pe itna XP
+
+# data[guild_id][user_id] = xp
+XP_DATA = {}
+_last_xp = {}
+
+
+def load_xp():
+    global XP_DATA
+    try:
+        with open(XP_FILE) as f:
+            XP_DATA = json.load(f)
+    except Exception:
+        XP_DATA = {}
+
+
+def save_xp():
+    try:
+        with open(XP_FILE, "w") as f:
+            json.dump(XP_DATA, f)
+    except Exception as e:
+        print("xp save error:", e)
+
+
+load_xp()
+
+
+def xp_for_level(level: int) -> int:
+    """Total XP jo is level tak pahunchne ke liye chahiye."""
+    return 5 * level * level + 50 * level + 100 * 0 if level > 0 else 0
+
+
+def level_from_xp(xp: int) -> int:
+    lvl = 0
+    while xp >= xp_for_level(lvl + 1):
+        lvl += 1
+    return lvl
+
+
+def get_xp(guild_id, user_id) -> int:
+    return int(XP_DATA.get(str(guild_id), {}).get(str(user_id), 0))
+
+
+def set_xp(guild_id, user_id, xp: int):
+    XP_DATA.setdefault(str(guild_id), {})[str(user_id)] = max(0, int(xp))
+    save_xp()
+    try:
+        _dirty["v"] = True
+    except NameError:
+        pass
+
+
+def is_admin(interaction: discord.Interaction) -> bool:
+    p = interaction.user.guild_permissions
+    return p.administrator or p.manage_guild
+
+
+def xp_bar(xp: int) -> str:
+    lvl = level_from_xp(xp)
+    cur = xp - xp_for_level(lvl)
+    need = xp_for_level(lvl + 1) - xp_for_level(lvl)
+    filled = int(10 * cur / need) if need else 10
+    return "\u2588" * filled + "\u2591" * (10 - filled) + f"  {cur}/{need}"
+
+
+
+# ================= MUSIC (YouTube search -> voice channel) =================
+import shutil
+
+try:
+    import imageio_ffmpeg
+    FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    FFMPEG_EXE = shutil.which("ffmpeg") or "ffmpeg"
+
+COOKIE_PATH = "/tmp/yt_cookies.txt"
+
+
+def setup_yt_cookies():
+    """Auto sign-in: cookies.txt ko Secret File ya YT_COOKIES env se uthao."""
+    for p in ("/etc/secrets/cookies.txt", "cookies.txt"):
+        if os.path.exists(p):
+            shutil.copy(p, COOKIE_PATH)
+            return COOKIE_PATH
+    data = os.environ.get("YT_COOKIES", "").strip()
+    if data:
+        with open(COOKIE_PATH, "w") as f:
+            f.write(data.replace("\\n", "\n") if "\n" not in data else data)
+        return COOKIE_PATH
+    return None
+
+
+YT_COOKIE_FILE = setup_yt_cookies()
+print("YouTube cookies:", "loaded" if YT_COOKIE_FILE else "NOT set")
+
+# guild_id -> {"queue": deque, "current": dict|None, "text": channel}
+MUSIC = {}
+
+
+def mstate(gid):
+    return MUSIC.setdefault(gid, {"queue": deque(), "current": None, "text": None, "idle": None})
+
+
+def yt_lookup(query: str):
+    """Pehla YouTube result: {'title','url','stream','headers','duration','page'}"""
+    target = query if re.match(r"https?://", query) else f"ytsearch1:{query}"
+    opts = {
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    if YT_COOKIE_FILE:
+        opts["cookiefile"] = YT_COOKIE_FILE
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+    if "entries" in info:
+        entries = [e for e in info["entries"] if e]
+        if not entries:
+            return None
+        info = entries[0]
+    return {
+        "title": info.get("title", "Unknown"),
+        "stream": info["url"],
+        "headers": info.get("http_headers", {}),
+        "duration": info.get("duration") or 0,
+        "page": info.get("webpage_url", ""),
+    }
+
+
+def make_source(track):
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in track["headers"].items())
+    before = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    if hdr:
+        before += f' -headers "{hdr}"'
+    return discord.FFmpegOpusAudio(
+        track["stream"], executable=FFMPEG_EXE, bitrate=128,
+        before_options=before, options="-vn",
+    )
+
+
+def fmt_dur(s):
+    s = int(s or 0)
+    return f"{s // 60}:{s % 60:02d}" if s else "live"
+
+
+async def play_next(guild: discord.Guild):
+    st = mstate(guild.id)
+    vc = guild.voice_client
+    if not vc or not vc.is_connected():
+        st["current"] = None
+        return
+    if not st["queue"]:
+        st["current"] = None
+        # 2 min koi gaana nahi to voice se nikal jao
+        async def leave_later():
+            await asyncio.sleep(120)
+            v = guild.voice_client
+            if v and not v.is_playing() and not v.is_paused() and not st["queue"]:
+                await v.disconnect()
+        if st["idle"]:
+            st["idle"].cancel()
+        st["idle"] = asyncio.create_task(leave_later())
+        return
+    track = st["queue"].popleft()
+    st["current"] = track
+    try:
+        source = await asyncio.to_thread(make_source, track)
+    except Exception as e:
+        print("source error:", e)
+        await play_next(guild)
+        return
+
+    def after(err):
+        if err:
+            print("player error:", err)
+        asyncio.run_coroutine_threadsafe(play_next(guild), bot.loop)
+
+    vc.play(source, after=after)
+    if st["text"]:
+        try:
+            await st["text"].send(f"\U0001F3B6 Ab baj raha hai: **{track['title']}** ({fmt_dur(track['duration'])})")
+        except Exception:
+            pass
+
+
+
+# ================= AUTO BACKUP (har 12 ghante, Discord channel mein) =================
+BACKUP_CFG = "backup_channel.json"
+BACKUP_HOURS = int(os.environ.get("BACKUP_HOURS", "12"))
+BACKUP_TAG = "XPBACKUP"
+
+
+def load_backup_channel():
+    env = os.environ.get("BACKUP_CHANNEL_ID", "").strip()
+    if env.isdigit():
+        return int(env)
+    try:
+        with open(BACKUP_CFG) as f:
+            return int(json.load(f))
+    except Exception:
+        return None
+
+
+def save_backup_channel(cid):
+    try:
+        with open(BACKUP_CFG, "w") as f:
+            json.dump(cid, f)
+    except Exception as e:
+        print("backup cfg save error:", e)
+
+
+BACKUP_CHANNEL = load_backup_channel()
+
+
+async def send_backup(channel):
+    import io
+    payload = {
+        "version": 2,
+        "saved_at": int(time.time()),
+        "xp": XP_DATA,
+        "autopost": list(AUTOPOST_CHANNELS),
+        "sent": list(SENT),
+        "backup_channel": BACKUP_CHANNEL,
+    }
+    data = json.dumps(payload).encode()
+    await channel.send(
+        content=f"{BACKUP_TAG} {int(time.time())}",
+        file=discord.File(io.BytesIO(data), filename="bot_backup.json"),
+    )
+
+
+async def restore_from_backup():
+    """Start hote hi sabse naya backup padho aur merge karo (jiska XP zyada, wahi rakho)."""
+    global XP_DATA
+    if not BACKUP_CHANNEL:
+        return
+    try:
+        ch = bot.get_channel(BACKUP_CHANNEL) or await bot.fetch_channel(BACKUP_CHANNEL)
+        async for m in ch.history(limit=100):
+            if m.author.id == bot.user.id and m.content.startswith(BACKUP_TAG) and m.attachments:
+                raw = await m.attachments[0].read()
+                d = json.loads(raw)
+                for gid, users in d.get("xp", {}).items():
+                    cur = XP_DATA.setdefault(gid, {})
+                    for uid, xp in users.items():
+                        if int(xp) > int(cur.get(uid, 0)):
+                            cur[uid] = int(xp)
+                save_xp()
+                for cid in d.get("autopost", []):
+                    AUTOPOST_CHANNELS.add(int(cid))
+                save_channels(list(AUTOPOST_CHANNELS))
+                for k in d.get("sent", []):
+                    mark_sent(k)
+                print("Backup restore ho gaya:", m.created_at)
+                return
+    except Exception as e:
+        print("restore error:", e)
+
+
+_dirty = {"v": False}
+
+
+@tasks.loop(minutes=5)
+async def dirty_backup_loop():
+    """XP badla ho to 5 min ke andar backup bhejo (12 ghante ka wait nahi)."""
+    if not BACKUP_CHANNEL or not _dirty["v"]:
+        return
+    _dirty["v"] = False
+    try:
+        ch = bot.get_channel(BACKUP_CHANNEL) or await bot.fetch_channel(BACKUP_CHANNEL)
+        await send_backup(ch)
+        # purane backups saaf: sirf latest 20 rakho
+        keep = 0
+        async for m in ch.history(limit=200):
+            if m.author.id == bot.user.id and m.content.startswith(BACKUP_TAG):
+                keep += 1
+                if keep > 20:
+                    try:
+                        await m.delete()
+                    except Exception:
+                        pass
+    except Exception as e:
+        print("dirty backup error:", e)
+        _dirty["v"] = True
+
+
+@dirty_backup_loop.before_loop
+async def _dirty_wait():
+    await bot.wait_until_ready()
+
+
+
+BACKUP_CH_NAME = "bot-backup"
+
+
+async def ensure_backup_channel():
+    """Backup channel khud dhundo ya banao (private, sirf admin + bot dekh sake)."""
+    global BACKUP_CHANNEL
+    # 1) pehle se set channel abhi bhi hai?
+    if BACKUP_CHANNEL:
+        try:
+            ch = bot.get_channel(BACKUP_CHANNEL) or await bot.fetch_channel(BACKUP_CHANNEL)
+            if ch:
+                return
+        except Exception:
+            BACKUP_CHANNEL = None
+    for guild in bot.guilds:
+        # 2) naam se dhundo (Render wipe ke baad bhi mil jayega)
+        found = discord.utils.get(guild.text_channels, name=BACKUP_CH_NAME)
+        if found:
+            BACKUP_CHANNEL = found.id
+            save_backup_channel(found.id)
+            return
+    for guild in bot.guilds:
+        # 3) nahi mila to naya private channel banao
+        try:
+            overwrites = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, attach_files=True, read_message_history=True),
+            }
+            ch = await guild.create_text_channel(
+                BACKUP_CH_NAME, overwrites=overwrites,
+                topic="Bot ka automatic backup. Is channel ko delete mat karna.")
+            BACKUP_CHANNEL = ch.id
+            save_backup_channel(ch.id)
+            await ch.send("Backup channel ban gaya. Yahan bot apne aap backup bhejega, isko delete mat karna.")
+            return
+        except Exception as e:
+            print("backup channel create error:", e)
+
+
+@tasks.loop(hours=12)
+async def backup_loop():
+    if not BACKUP_CHANNEL or backup_loop.current_loop == 0:
+        return
+    try:
+        ch = bot.get_channel(BACKUP_CHANNEL) or await bot.fetch_channel(BACKUP_CHANNEL)
+        await send_backup(ch)
+    except Exception as e:
+        print("backup error:", e)
+
+
+@backup_loop.before_loop
+async def _backup_wait():
+    await bot.wait_until_ready()
+
+
 class PinBot(discord.Client):
     def __init__(self):
-        super().__init__(intents=discord.Intents.default())
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = False
+        super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
         await self.tree.sync()
         autopost.change_interval(minutes=INTERVAL_MIN)
         autopost.start()
+        backup_loop.change_interval(hours=BACKUP_HOURS)
+        backup_loop.start()
+        dirty_backup_loop.start()
         app = web.Application()
         app.router.add_get("/", lambda request: web.Response(text="Bot chal raha hai"))
         runner = web.AppRunner(app)
@@ -477,9 +838,306 @@ async def autopost_stop(interaction: discord.Interaction):
     await interaction.response.send_message("Auto-post is channel mein band kar diya.")
 
 
+@bot.tree.command(name="nuke", description="Is channel ke SAARE messages delete kar do (channel clone hoga)")
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.guild_only()
+async def nuke(interaction: discord.Interaction):
+    ch = interaction.channel
+    if not isinstance(ch, discord.TextChannel):
+        await interaction.response.send_message("Ye sirf normal text channel mein chalega.", ephemeral=True)
+        return
+    perms = ch.permissions_for(interaction.user)
+    if not (perms.manage_channels or perms.administrator):
+        await interaction.response.send_message("Tumhare paas Manage Channels permission nahi hai.", ephemeral=True)
+        return
+
+    await interaction.response.send_message("Nuke ho raha hai...", ephemeral=True)
+    old_id = ch.id
+    try:
+        new_ch = await ch.clone(reason=f"Nuke by {interaction.user}")
+        await new_ch.edit(position=ch.position)
+        await ch.delete(reason=f"Nuke by {interaction.user}")
+    except discord.Forbidden:
+        # Clone ki permission nahi: purane tareeke se purge karo
+        try:
+            await ch.purge(limit=None)
+            await ch.send("Saare messages delete ho gaye.", delete_after=5)
+        except Exception as e:
+            print("nuke purge error:", e)
+        return
+    except Exception as e:
+        print("nuke error:", e)
+        return
+
+    # Autopost wale channel ka ID naye channel pe shift karo
+    if old_id in AUTOPOST_CHANNELS:
+        AUTOPOST_CHANNELS.discard(old_id)
+        AUTOPOST_CHANNELS.add(new_ch.id)
+        save_channels(list(AUTOPOST_CHANNELS))
+    await new_ch.send("Channel nuke ho gaya. Saaf!", delete_after=10)
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+    now = time.time()
+    key = (message.guild.id, message.author.id)
+    if now - _last_xp.get(key, 0) < XP_COOLDOWN:
+        return
+    _last_xp[key] = now
+    before = get_xp(message.guild.id, message.author.id)
+    after = before + random.randint(XP_MIN, XP_MAX)
+    set_xp(message.guild.id, message.author.id, after)
+    if level_from_xp(after) > level_from_xp(before):
+        try:
+            await message.channel.send(
+                f"\U0001F389 {message.author.mention} level up! Ab tum **Level {level_from_xp(after)}** pe ho!"
+            )
+        except Exception:
+            pass
+
+
+@bot.tree.command(name="rank", description="Apna ya kisi ka level aur XP dekho")
+@app_commands.describe(user="Jiska rank dekhna hai (khali chhodo to apna)")
+@app_commands.guild_only()
+async def rank_cmd(interaction: discord.Interaction, user: discord.Member = None):
+    user = user or interaction.user
+    xp = get_xp(interaction.guild_id, user.id)
+    board = sorted(XP_DATA.get(str(interaction.guild_id), {}).items(), key=lambda x: -x[1])
+    pos = next((i + 1 for i, (uid, _) in enumerate(board) if uid == str(user.id)), "-")
+    e = discord.Embed(title=f"{user.display_name} ka Rank", color=0x5865F2)
+    e.add_field(name="Level", value=str(level_from_xp(xp)))
+    e.add_field(name="XP", value=str(xp))
+    e.add_field(name="Rank", value=f"#{pos}")
+    e.add_field(name="Progress", value=f"`{xp_bar(xp)}`", inline=False)
+    e.set_thumbnail(url=user.display_avatar.url)
+    await interaction.response.send_message(embed=e)
+
+
+@bot.tree.command(name="leaderboard", description="Server ke top 10 log")
+@app_commands.guild_only()
+async def leaderboard_cmd(interaction: discord.Interaction):
+    board = sorted(XP_DATA.get(str(interaction.guild_id), {}).items(), key=lambda x: -x[1])[:10]
+    if not board:
+        await interaction.response.send_message("Abhi kisi ke paas XP nahi hai.")
+        return
+    medals = ["\U0001F947", "\U0001F948", "\U0001F949"]
+    lines = []
+    for i, (uid, xp) in enumerate(board):
+        tag = medals[i] if i < 3 else f"`#{i + 1}`"
+        lines.append(f"{tag} <@{uid}>  \u2014  Level {level_from_xp(xp)}  ({xp} XP)")
+    e = discord.Embed(title="Leaderboard", description="\n".join(lines), color=0xFFC107)
+    await interaction.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="givexp", description="[Admin] Kisi ko XP do")
+@app_commands.describe(user="Kisko", amount="Kitna XP")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def givexp_cmd(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 1, 100000000]):
+    if not is_admin(interaction):
+        await interaction.response.send_message("Sirf admin ye kar sakta hai.", ephemeral=True)
+        return
+    new = get_xp(interaction.guild_id, user.id) + amount
+    set_xp(interaction.guild_id, user.id, new)
+    await interaction.response.send_message(
+        f"{user.mention} ko **{amount} XP** mila. Ab: {new} XP, Level {level_from_xp(new)}.",
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="removexp", description="[Admin] Kisi ka XP kam karo")
+@app_commands.describe(user="Kisko", amount="Kitna XP kam karna hai")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def removexp_cmd(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 1, 100000000]):
+    if not is_admin(interaction):
+        await interaction.response.send_message("Sirf admin ye kar sakta hai.", ephemeral=True)
+        return
+    new = max(0, get_xp(interaction.guild_id, user.id) - amount)
+    set_xp(interaction.guild_id, user.id, new)
+    await interaction.response.send_message(
+        f"{user.mention} ka XP kam hua. Ab: {new} XP, Level {level_from_xp(new)}.",
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="setlevel", description="[Admin] Kisi ka level seedha set karo")
+@app_commands.describe(user="Kisko", level="Kaunsa level (0 se 1000)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def setlevel_cmd(interaction: discord.Interaction, user: discord.Member, level: app_commands.Range[int, 0, 1000]):
+    if not is_admin(interaction):
+        await interaction.response.send_message("Sirf admin ye kar sakta hai.", ephemeral=True)
+        return
+    set_xp(interaction.guild_id, user.id, xp_for_level(level))
+    await interaction.response.send_message(
+        f"{user.mention} ka level ab **{level}** hai ({xp_for_level(level)} XP).",
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="setxp", description="[Admin] Kisi ka XP seedha set karo")
+@app_commands.describe(user="Kisko", amount="Kitna XP")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def setxp_cmd(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 0, 100000000]):
+    if not is_admin(interaction):
+        await interaction.response.send_message("Sirf admin ye kar sakta hai.", ephemeral=True)
+        return
+    set_xp(interaction.guild_id, user.id, amount)
+    await interaction.response.send_message(
+        f"{user.mention} ka XP ab **{amount}** hai, Level {level_from_xp(amount)}.",
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="resetxp", description="[Admin] Kisi ka XP zero karo")
+@app_commands.describe(user="Kisko reset karna hai")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def resetxp_cmd(interaction: discord.Interaction, user: discord.Member):
+    if not is_admin(interaction):
+        await interaction.response.send_message("Sirf admin ye kar sakta hai.", ephemeral=True)
+        return
+    set_xp(interaction.guild_id, user.id, 0)
+    await interaction.response.send_message(
+        f"{user.mention} ka XP reset ho gaya.", allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="play", description="YouTube pe gaana search karke pehla result bajao")
+@app_commands.describe(query="Gaane ka naam ya YouTube link")
+@app_commands.guild_only()
+async def play_cmd(interaction: discord.Interaction, query: str):
+    voice = getattr(interaction.user, "voice", None)
+    if not voice or not voice.channel:
+        await interaction.response.send_message("Pehle kisi voice channel mein jao.", ephemeral=True)
+        return
+    await interaction.response.defer(thinking=True)
+    try:
+        track = await asyncio.to_thread(yt_lookup, query)
+    except Exception as e:
+        msg = str(e)
+        print("yt error:", msg)
+        if "Sign in" in msg or "bot" in msg.lower():
+            await interaction.followup.send("YouTube ne block kiya (sign-in chahiye). Cookies set karo (YT_COOKIES ya cookies.txt).")
+        else:
+            await interaction.followup.send("Gaana nahi mila ya load nahi hua. Dobara try karo.")
+        return
+    if not track:
+        await interaction.followup.send("Kuch nahi mila.")
+        return
+
+    guild = interaction.guild
+    st = mstate(guild.id)
+    st["text"] = interaction.channel
+    if st["idle"]:
+        st["idle"].cancel()
+        st["idle"] = None
+    vc = guild.voice_client
+    try:
+        if vc is None:
+            vc = await voice.channel.connect()
+        elif vc.channel != voice.channel:
+            await vc.move_to(voice.channel)
+    except Exception as e:
+        print("voice connect error:", e)
+        await interaction.followup.send("Voice channel join nahi ho paya (bot ko Connect/Speak permission chahiye).")
+        return
+
+    st["queue"].append(track)
+    if vc.is_playing() or vc.is_paused():
+        await interaction.followup.send(f"Queue mein joda: **{track['title']}** (#{len(st['queue'])})")
+    else:
+        await interaction.followup.send(f"Mil gaya: **{track['title']}**")
+        await play_next(guild)
+
+
+@bot.tree.command(name="skip", description="Abhi ka gaana skip karo")
+@app_commands.guild_only()
+async def skip_cmd(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    if vc and (vc.is_playing() or vc.is_paused()):
+        vc.stop()
+        await interaction.response.send_message("Skip kar diya.")
+    else:
+        await interaction.response.send_message("Kuch baj nahi raha.", ephemeral=True)
+
+
+@bot.tree.command(name="pause", description="Gaana pause karo")
+@app_commands.guild_only()
+async def pause_cmd(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    if vc and vc.is_playing():
+        vc.pause()
+        await interaction.response.send_message("Pause.")
+    else:
+        await interaction.response.send_message("Kuch baj nahi raha.", ephemeral=True)
+
+
+@bot.tree.command(name="resume", description="Gaana dobara chalu karo")
+@app_commands.guild_only()
+async def resume_cmd(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    if vc and vc.is_paused():
+        vc.resume()
+        await interaction.response.send_message("Resume.")
+    else:
+        await interaction.response.send_message("Pause kuch nahi hai.", ephemeral=True)
+
+
+@bot.tree.command(name="stop", description="Gaana band karo, queue saaf karo aur voice se niklo")
+@app_commands.guild_only()
+async def stop_cmd(interaction: discord.Interaction):
+    st = mstate(interaction.guild_id)
+    st["queue"].clear()
+    st["current"] = None
+    vc = interaction.guild.voice_client
+    if vc:
+        vc.stop()
+        await vc.disconnect()
+    await interaction.response.send_message("Band kar diya.")
+
+
+@bot.tree.command(name="queue", description="Gaano ki queue dekho")
+@app_commands.guild_only()
+async def queue_cmd(interaction: discord.Interaction):
+    st = mstate(interaction.guild_id)
+    lines = []
+    if st["current"]:
+        lines.append(f"Abhi: **{st['current']['title']}**")
+    for i, t in enumerate(list(st["queue"])[:10], 1):
+        lines.append(f"{i}. {t['title']} ({fmt_dur(t['duration'])})")
+    await interaction.response.send_message("\n".join(lines) if lines else "Queue khali hai.")
+
+
+@bot.tree.command(name="backup_here", description="[Admin] Is channel ko backup channel banao (har 12 ghante backup yahan aayega)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def backup_here(interaction: discord.Interaction):
+    global BACKUP_CHANNEL
+    BACKUP_CHANNEL = interaction.channel_id
+    save_backup_channel(BACKUP_CHANNEL)
+    await interaction.response.send_message(
+        f"Backup channel set! Ab har {BACKUP_HOURS} ghante mein yahan backup file aayegi. Is channel ko delete mat karna."
+    )
+    await send_backup(interaction.channel)
+
+
+@bot.tree.command(name="backup_now", description="[Admin] Abhi backup bhejo")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def backup_now(interaction: discord.Interaction):
+    if not BACKUP_CHANNEL:
+        await interaction.response.send_message("Pehle `/backup_here` chalao.", ephemeral=True)
+        return
+    ch = bot.get_channel(BACKUP_CHANNEL) or await bot.fetch_channel(BACKUP_CHANNEL)
+    await send_backup(ch)
+    await interaction.response.send_message("Backup bhej diya.", ephemeral=True)
+
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user}")
+    await ensure_backup_channel()
+    await restore_from_backup()
 
 
 token = os.environ.get("DISCORD_TOKEN")
