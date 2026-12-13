@@ -466,24 +466,24 @@ def mstate(gid):
     return MUSIC.setdefault(gid, {"queue": deque(), "current": None, "text": None, "idle": None})
 
 
-def yt_lookup(query: str):
-    """Pehla YouTube result: {'title','url','stream','headers','duration','page'}"""
-    target = query if re.match(r"https?://", query) else f"ytsearch1:{query}"
+def _extract(target: str, use_cookies: bool = True):
     opts = {
         "format": "bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
     }
-    if YT_COOKIE_FILE:
+    if use_cookies and YT_COOKIE_FILE:
         opts["cookiefile"] = YT_COOKIE_FILE
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target, download=False)
-    if "entries" in info:
+    if info and "entries" in info:
         entries = [e for e in info["entries"] if e]
         if not entries:
             return None
         info = entries[0]
+    if not info:
+        return None
     return {
         "title": info.get("title", "Unknown"),
         "stream": info["url"],
@@ -491,6 +491,20 @@ def yt_lookup(query: str):
         "duration": info.get("duration") or 0,
         "page": info.get("webpage_url", ""),
     }
+
+
+def yt_lookup(query: str):
+    """YouTube pehle; agar block ho to SoundCloud se gaana lo."""
+    is_url = re.match(r"https?://", query)
+    try:
+        return _extract(query if is_url else f"ytsearch1:{query}")
+    except Exception as e:
+        print("yt error:", str(e)[:300])
+        if is_url:
+            raise
+    # YouTube fail hua: SoundCloud fallback
+    print("SoundCloud fallback try kar raha hu:", query)
+    return _extract(f"scsearch1:{query}", use_cookies=False)
 
 
 def make_source(track):
@@ -712,6 +726,185 @@ async def _backup_wait():
     await bot.wait_until_ready()
 
 
+# ================= RANK CARD (image) =================
+import io
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+FONT_URL_BOLD = "https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-Bold.ttf"
+FONT_URL_REG = "https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-Medium.ttf"
+_font_cache = {}
+
+
+def _get_font(kind: str, size: int):
+    key = (kind, size)
+    if key in _font_cache:
+        return _font_cache[key]
+    path = f"/tmp/poppins_{kind}.ttf"
+    if not os.path.exists(path):
+        try:
+            r = requests.get(FONT_URL_BOLD if kind == "bold" else FONT_URL_REG, timeout=20)
+            if r.status_code == 200:
+                with open(path, "wb") as f:
+                    f.write(r.content)
+        except Exception as e:
+            print("font download error:", e)
+    candidates = [path,
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if kind == "bold" else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                  "DejaVuSans-Bold.ttf" if kind == "bold" else "DejaVuSans.ttf"]
+    for p in candidates:
+        try:
+            f = ImageFont.truetype(p, size)
+            _font_cache[key] = f
+            return f
+        except Exception:
+            continue
+    f = ImageFont.load_default()
+    _font_cache[key] = f
+    return f
+
+
+def _gradient(w, h, c1, c2):
+    base = Image.new("RGB", (w, h), c1)
+    top = Image.new("RGB", (w, h), c2)
+    mask = Image.linear_gradient("L").resize((w, h)).rotate(90, expand=False).transpose(Image.FLIP_LEFT_RIGHT)
+    return Image.composite(top, base, mask)
+
+
+def _fmt(n):
+    n = int(n)
+    return f"{n/1000:.1f}K" if n >= 10000 else str(n)
+
+
+def make_rank_card(name: str, avatar_bytes: bytes, level: int, xp: int, cur: int, need: int, pos, status_color=(88, 101, 242)):
+    W, H = 934, 300
+    bg = _gradient(W, H, (24, 20, 48), (88, 40, 120)).convert("RGBA")
+
+    # soft glow blobs
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((-80, -120, 280, 200), fill=(255, 80, 160, 90))
+    gd.ellipse((W - 300, H - 150, W + 100, H + 150), fill=(60, 200, 255, 80))
+    glow = glow.filter(ImageFilter.GaussianBlur(60))
+    bg = Image.alpha_composite(bg, glow)
+
+    # glass panel
+    panel = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(panel)
+    pd.rounded_rectangle((20, 20, W - 20, H - 20), radius=28, fill=(10, 10, 25, 150), outline=(255, 255, 255, 40), width=2)
+    bg = Image.alpha_composite(bg, panel)
+    d = ImageDraw.Draw(bg)
+
+    # avatar (round + ring)
+    AV = 180
+    ax, ay = 52, (H - AV) // 2
+    try:
+        av = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA").resize((AV, AV))
+    except Exception:
+        av = Image.new("RGBA", (AV, AV), (80, 80, 120, 255))
+    m = Image.new("L", (AV, AV), 0)
+    ImageDraw.Draw(m).ellipse((0, 0, AV, AV), fill=255)
+    ring = Image.new("RGBA", (AV + 16, AV + 16), (0, 0, 0, 0))
+    rg = ImageDraw.Draw(ring)
+    rg.ellipse((0, 0, AV + 15, AV + 15), fill=(255, 255, 255, 255))
+    ring_grad = _gradient(AV + 16, AV + 16, (255, 90, 170), (70, 200, 255)).convert("RGBA")
+    ring_grad.putalpha(ring.split()[3])
+    bg.paste(ring_grad, (ax - 8, ay - 8), ring_grad)
+    bg.paste(av, (ax, ay), m)
+
+    tx = ax + AV + 50
+    f_name = _get_font("bold", 40)
+    f_small = _get_font("reg", 22)
+    f_big = _get_font("bold", 54)
+    f_mid = _get_font("bold", 28)
+
+    # name (trim if long)
+    nm = name
+    while d.textlength(nm, font=f_name) > W - tx - 60 and len(nm) > 3:
+        nm = nm[:-2]
+    if nm != name:
+        nm += "…"
+    d.text((tx, 45), nm, font=f_name, fill=(255, 255, 255, 255))
+
+    # RANK & LEVEL on right
+    rank_txt = f"#{pos}"
+    lvl_txt = str(level)
+    rx = W - 60
+    lw = d.textlength(lvl_txt, font=f_big)
+    d.text((rx - lw, 40), lvl_txt, font=f_big, fill=(255, 215, 90, 255))
+    d.text((rx - lw - d.textlength("LEVEL ", font=f_small), 66), "LEVEL ", font=f_small, fill=(255, 215, 90, 255))
+    rw = d.textlength(rank_txt, font=f_mid)
+    d.text((rx - rw, 105), rank_txt, font=f_mid, fill=(120, 220, 255, 255))
+    d.text((rx - rw - d.textlength("RANK ", font=f_small), 111), "RANK ", font=f_small, fill=(120, 220, 255, 255))
+
+    # XP text
+    d.text((tx, 150), f"{_fmt(cur)} / {_fmt(need)} XP", font=f_small, fill=(210, 210, 235, 255))
+    tot = f"Total {_fmt(xp)} XP"
+    d.text((W - 60 - d.textlength(tot, font=f_small), 150), tot, font=f_small, fill=(210, 210, 235, 255))
+
+    # progress bar
+    bx0, by0, bx1, by1 = tx, 195, W - 60, 233
+    d.rounded_rectangle((bx0, by0, bx1, by1), radius=19, fill=(255, 255, 255, 35))
+    frac = 0 if need <= 0 else max(0.0, min(1.0, cur / need))
+    fw = int((bx1 - bx0) * frac)
+    if fw > 0:
+        fw = max(fw, 38)
+        bar = _gradient(fw, by1 - by0, (255, 90, 170), (70, 200, 255)).convert("RGBA")
+        bm = Image.new("L", (fw, by1 - by0), 0)
+        ImageDraw.Draw(bm).rounded_rectangle((0, 0, fw - 1, by1 - by0 - 1), radius=19, fill=255)
+        bg.paste(bar, (bx0, by0), bm)
+    pct = f"{int(frac * 100)}%"
+    d.text(((bx0 + bx1) // 2 - d.textlength(pct, font=f_small) // 2, by0 + 3), pct, font=f_small, fill=(255, 255, 255, 255))
+
+    out = io.BytesIO()
+    bg.convert("RGB").save(out, format="PNG")
+    out.seek(0)
+    return out
+
+
+# ================= AI CHAT (Gemini) : /ask + mention =================
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip()
+AI_PERSONA = os.environ.get(
+    "AI_PERSONA",
+    "Tum ek mazedaar Discord bot ho jo dosto ke group mein baat karta hai. "
+    "Hinglish (Hindi + English, Roman script) mein chhote, funny, friendly jawab do, "
+    "thodi masti aur halka roast chalega par kabhi kisi ko hurt mat karo. "
+    "Jawab 1 se 4 chhote vakyon mein rakho jab tak koi lamba explanation na maange. "
+    "Agar user Hindi script mein likhe to Hindi script mein jawab do.",
+)
+AI_HISTORY = {}   # channel_id -> deque of (role, text)
+_ai_last = {}
+
+
+def gemini_reply(channel_id: int, user_name: str, text: str) -> str:
+    if not GEMINI_KEY:
+        return "AI chalu nahi hai: Render Environment mein GEMINI_API_KEY daalo."
+    hist = AI_HISTORY.setdefault(channel_id, deque(maxlen=12))
+    contents = [{"role": r, "parts": [{"text": t}]} for r, t in hist]
+    contents.append({"role": "user", "parts": [{"text": f"{user_name}: {text}"}]})
+    body = {
+        "systemInstruction": {"parts": [{"text": AI_PERSONA}]},
+        "contents": contents,
+        "generationConfig": {"maxOutputTokens": 600, "temperature": 0.9},
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    r = requests.post(url, params={"key": GEMINI_KEY}, json=body, timeout=40)
+    if r.status_code != 200:
+        print("gemini error:", r.status_code, r.text[:300])
+        if r.status_code == 429:
+            return "Abhi bahut zyada sawal aa gaye, thodi der baad try karo."
+        if r.status_code in (400, 403):
+            return "AI ki key ya model sahi nahi hai. Render mein GEMINI_API_KEY / GEMINI_MODEL check karo."
+        return "AI abhi jawab nahi de paya, dobara try karo."
+    try:
+        out = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        return "AI ne kuch khaas jawab nahi diya, dusre tareeke se pucho."
+    hist.append(("user", f"{user_name}: {text}"))
+    hist.append(("model", out))
+    return out[:1900]
+
+
 class PinBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
@@ -881,6 +1074,21 @@ async def nuke(interaction: discord.Interaction):
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
+    # --- AI: bot ko tag kiya to jawab do ---
+    if bot.user and bot.user in message.mentions:
+        t = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
+        nowt = time.time()
+        if t and nowt - _ai_last.get(message.author.id, 0) > 3:
+            _ai_last[message.author.id] = nowt
+            async with message.channel.typing():
+                try:
+                    reply = await asyncio.to_thread(gemini_reply, message.channel.id, message.author.display_name, t)
+                except Exception as ex:
+                    print("ai error:", ex)
+                    reply = "AI mein kuch gadbad ho gayi, dobara try karo."
+            await message.reply(reply, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        elif not t:
+            await message.reply("Haan bolo, kya poochna hai?", mention_author=False)
     now = time.time()
     key = (message.guild.id, message.author.id)
     if now - _last_xp.get(key, 0) < XP_COOLDOWN:
@@ -898,21 +1106,25 @@ async def on_message(message: discord.Message):
             pass
 
 
-@bot.tree.command(name="rank", description="Apna ya kisi ka level aur XP dekho")
+@bot.tree.command(name="rank", description="Apna ya kisi ka rank card dekho")
 @app_commands.describe(user="Jiska rank dekhna hai (khali chhodo to apna)")
 @app_commands.guild_only()
 async def rank_cmd(interaction: discord.Interaction, user: discord.Member = None):
+    await interaction.response.defer()
     user = user or interaction.user
     xp = get_xp(interaction.guild_id, user.id)
     board = sorted(XP_DATA.get(str(interaction.guild_id), {}).items(), key=lambda x: -x[1])
     pos = next((i + 1 for i, (uid, _) in enumerate(board) if uid == str(user.id)), "-")
-    e = discord.Embed(title=f"{user.display_name} ka Rank", color=0x5865F2)
-    e.add_field(name="Level", value=str(level_from_xp(xp)))
-    e.add_field(name="XP", value=str(xp))
-    e.add_field(name="Rank", value=f"#{pos}")
-    e.add_field(name="Progress", value=f"`{xp_bar(xp)}`", inline=False)
-    e.set_thumbnail(url=user.display_avatar.url)
-    await interaction.response.send_message(embed=e)
+    lvl = level_from_xp(xp)
+    cur = xp - xp_for_level(lvl)
+    need = xp_for_level(lvl + 1) - xp_for_level(lvl)
+    try:
+        avatar = await user.display_avatar.replace(size=256, format="png").read()
+        img = await asyncio.to_thread(make_rank_card, user.display_name, avatar, lvl, xp, cur, need, pos)
+        await interaction.followup.send(file=discord.File(img, filename="rank.png"))
+    except Exception as ex:
+        print("rank card error:", ex)
+        await interaction.followup.send(f"{user.display_name}: Level {lvl}, {xp} XP, Rank #{pos}")
 
 
 @bot.tree.command(name="leaderboard", description="Server ke top 10 log")
@@ -1017,7 +1229,7 @@ async def play_cmd(interaction: discord.Interaction, query: str):
         msg = str(e)
         print("yt error:", msg)
         if "Sign in" in msg or "bot" in msg.lower():
-            await interaction.followup.send("YouTube ne block kiya (sign-in chahiye). Cookies set karo (YT_COOKIES ya cookies.txt).")
+            await interaction.followup.send("YouTube ne block kiya aur SoundCloud pe bhi nahi mila. Thodi der baad ya dusra naam try karo.")
         else:
             await interaction.followup.send("Gaana nahi mila ya load nahi hua. Dobara try karo.")
         return
@@ -1133,6 +1345,24 @@ async def backup_now(interaction: discord.Interaction):
     await interaction.response.send_message("Backup bhej diya.", ephemeral=True)
 
 
+@bot.tree.command(name="ask", description="AI se kuch bhi pucho")
+@app_commands.describe(question="Tumhara sawal")
+async def ask_cmd(interaction: discord.Interaction, question: str):
+    await interaction.response.defer(thinking=True)
+    try:
+        reply = await asyncio.to_thread(gemini_reply, interaction.channel_id, interaction.user.display_name, question)
+    except Exception as ex:
+        print("ask error:", ex)
+        reply = "AI mein kuch gadbad ho gayi, dobara try karo."
+    await interaction.followup.send(reply[:1900], allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="ask_reset", description="Is channel ki AI baat-cheet ki yaad mita do")
+async def ask_reset(interaction: discord.Interaction):
+    AI_HISTORY.pop(interaction.channel_id, None)
+    await interaction.response.send_message("AI ki yaad saaf ho gayi.", ephemeral=True)
+
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user}")
@@ -1143,4 +1373,11 @@ async def on_ready():
 token = os.environ.get("DISCORD_TOKEN")
 if not token:
     raise SystemExit("DISCORD_TOKEN set nahi hai")
-bot.run(token)
+try:
+    bot.run(token)
+except discord.LoginFailure:
+    print("LOGIN FAIL: DISCORD_TOKEN galat hai. Developer Portal se naya token Reset karke Render mein daalo.")
+    raise
+except discord.PrivilegedIntentsRequired:
+    print("INTENT ERROR: Developer Portal > Bot mein Message Content Intent ON karo.")
+    raise
