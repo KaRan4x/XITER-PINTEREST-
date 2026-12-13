@@ -866,13 +866,16 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip()
 AI_PERSONA = os.environ.get(
     "AI_PERSONA",
-    "Tum ek mazedaar Discord bot ho jo dosto ke group mein baat karta hai. "
-    "Hinglish (Hindi + English, Roman script) mein chhote, funny, friendly jawab do, "
-    "thodi masti aur halka roast chalega par kabhi kisi ko hurt mat karo. "
+    "Tum ek Gen Z style ka desi Discord bot ho, jo dosto ke group mein bhai-bhai wali vibe mein baat karta hai. "
+    "Hinglish (Hindi + English, Roman script) mein bolo, bilkul ek close dost ki tarah: apnapan, befikri aur masti wala lehja. 'bhai', 'yaar', 'bro' jaise words kabhi-kabhi hi use karo, har line mein dohrao mat; zyada tar natural dost jaisa bolo, jaise 'arre kya baat kar raha hai', 'tension mat le, main hoon na', 'sahi pakde hain'. "
+    "Har jawab mein 1-3 emojis daalo (jaise \U0001F602\U0001F525\U0001F60E\U0001F4AF\U0001F91D\U0001F64C). "
+    "Chhote, funny, friendly jawab do, thodi masti aur halka roast chalega par kabhi kisi ko hurt mat karo. "
     "Jawab 1 se 4 chhote vakyon mein rakho jab tak koi lamba explanation na maange. "
-    "Agar user Hindi script mein likhe to Hindi script mein jawab do.",
+    "Agar user Hindi script mein likhe to Hindi script mein jawab do, wahi bhai wali vibe aur emojis ke saath.",
 )
 AI_HISTORY = {}   # channel_id -> deque of (role, text)
+_ai_session = {}  # (channel_id, user_id) -> last time
+AI_SESSION_SECS = int(os.environ.get("AI_SESSION_MIN", "10")) * 60
 _ai_last = {}
 
 
@@ -1074,10 +1077,18 @@ async def nuke(interaction: discord.Interaction):
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
-    # --- AI: bot ko tag kiya to jawab do ---
-    if bot.user and bot.user in message.mentions:
-        t = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
-        nowt = time.time()
+    # --- AI: bot ko tag kiya to jawab do, phir 10 min tak bina tag ke bhi ---
+    nowt = time.time()
+    ses_key = (message.channel.id, message.author.id)
+    mentioned = bool(bot.user and bot.user in message.mentions)
+    in_session = nowt - _ai_session.get(ses_key, 0) < AI_SESSION_SECS
+    if mentioned or in_session:
+        t = message.content
+        if bot.user:
+            t = t.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "")
+        t = t.strip()
+        if mentioned or t:
+            _ai_session[ses_key] = nowt
         if t and nowt - _ai_last.get(message.author.id, 0) > 3:
             _ai_last[message.author.id] = nowt
             async with message.channel.typing():
@@ -1087,7 +1098,7 @@ async def on_message(message: discord.Message):
                     print("ai error:", ex)
                     reply = "AI mein kuch gadbad ho gayi, dobara try karo."
             await message.reply(reply, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
-        elif not t:
+        elif not t and mentioned:
             await message.reply("Haan bolo, kya poochna hai?", mention_author=False)
     now = time.time()
     key = (message.guild.id, message.author.id)
