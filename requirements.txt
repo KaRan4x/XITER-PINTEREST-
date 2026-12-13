@@ -3,3 +3,5 @@ yt-dlp
 requests
 PyNaCl
 imageio-ffmpeg
+pillow
+aiohttp
