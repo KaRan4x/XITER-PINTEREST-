@@ -879,105 +879,65 @@ AI_SESSION_SECS = int(os.environ.get("AI_SESSION_MIN", "10")) * 60
 _ai_last = {}
 
 
-GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-
-
-def groq_reply(channel_id: int, user_name: str, text: str) -> str:
-    hist = AI_HISTORY.setdefault(channel_id, deque(maxlen=12))
-    msgs = [{"role": "system", "content": AI_PERSONA}]
-    for r, t in hist:
-        msgs.append({"role": "assistant" if r == "model" else "user", "content": t})
-    msgs.append({"role": "user", "content": f"{user_name}: {text}"})
-    r = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {GROQ_KEY}"},
-        json={"model": GROQ_MODEL, "messages": msgs, "max_tokens": 600, "temperature": 0.9},
-        timeout=40,
-    )
-    if r.status_code != 200:
-        print("groq error:", r.status_code, r.text[:600])
-        if r.status_code == 429:
-            return "Abhi bahut zyada sawal aa gaye, thodi der baad try karo."
-        if r.status_code in (400, 401, 403, 404):
-            return "AI ki key ya model sahi nahi hai. Render mein GROQ_API_KEY / GROQ_MODEL check karo."
-        return "AI abhi jawab nahi de paya, dobara try karo."
-    try:
-        out = r.json()["choices"][0]["message"]["content"].strip()
-    except Exception:
-        return "AI ne kuch khaas jawab nahi diya, dusre tareeke se pucho."
-    hist.append(("user", f"{user_name}: {text}"))
-    hist.append(("model", out))
-    return out[:1900]
-
-
-OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
-
-
-def openrouter_reply(channel_id: int, user_name: str, text: str) -> str:
-    hist = AI_HISTORY.setdefault(channel_id, deque(maxlen=12))
-    msgs = [{"role": "system", "content": AI_PERSONA}]
-    for r, t in hist:
-        msgs.append({"role": "assistant" if r == "model" else "user", "content": t})
-    msgs.append({"role": "user", "content": f"{user_name}: {text}"})
-    r = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={"Authorization": f"Bearer {OPENROUTER_KEY}"},
-        json={"model": OPENROUTER_MODEL, "messages": msgs, "max_tokens": 600, "temperature": 0.9},
-        timeout=40,
-    )
-    if r.status_code != 200:
-        print("openrouter error:", r.status_code, r.text[:600])
-        if r.status_code == 429:
-            return "Abhi bahut zyada sawal aa gaye, thodi der baad try karo."
-        if r.status_code in (400, 401, 403, 404):
-            return "AI ki key ya model sahi nahi hai. Render mein OPENROUTER_API_KEY / OPENROUTER_MODEL check karo."
-        return "AI abhi jawab nahi de paya, dobara try karo."
-    try:
-        out = r.json()["choices"][0]["message"]["content"].strip()
-    except Exception:
-        return "AI ne kuch khaas jawab nahi diya, dusre tareeke se pucho."
-    hist.append(("user", f"{user_name}: {text}"))
-    hist.append(("model", out))
-    return out[:1900]
-
-
 def _gemini_reply_old(channel_id: int, user_name: str, text: str) -> str:
-    if not GEMINI_KEY:
-        return "AI chalu nahi hai: Render Environment mein GEMINI_API_KEY daalo."
+    """Kai keys (comma se alag) aur kai models try karta hai. Error kabhi user ko nahi dikhata."""
+    keys = [k.strip() for k in GEMINI_KEY.split(",") if k.strip()]
+    if not keys:
+        return ""
     hist = AI_HISTORY.setdefault(channel_id, deque(maxlen=12))
     contents = [{"role": r, "parts": [{"text": t}]} for r, t in hist]
     contents.append({"role": "user", "parts": [{"text": f"{user_name}: {text}"}]})
     body = {
         "systemInstruction": {"parts": [{"text": AI_PERSONA}]},
         "contents": contents,
-        "generationConfig": {"maxOutputTokens": 600, "temperature": 0.9},
+        "generationConfig": {"maxOutputTokens": 300, "temperature": 0.9},
     }
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    r = requests.post(url, params={"key": GEMINI_KEY}, json=body, timeout=40)
-    if r.status_code != 200:
-        print("gemini error:", r.status_code, r.text[:600])
-        if r.status_code == 429:
-            return "Abhi bahut zyada sawal aa gaye, thodi der baad try karo."
-        if r.status_code in (400, 403):
-            return "AI ki key ya model sahi nahi hai. Render mein GEMINI_API_KEY / GEMINI_MODEL check karo."
-        return "AI abhi jawab nahi de paya, dobara try karo."
-    try:
-        out = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    except Exception:
-        return "AI ne kuch khaas jawab nahi diya, dusre tareeke se pucho."
-    hist.append(("user", f"{user_name}: {text}"))
-    hist.append(("model", out))
-    return out[:1900]
+    models = []
+    for m in ("gemini-2.0-flash-lite", "gemini-2.0-flash", GEMINI_MODEL):
+        if m and m not in models:
+            models.append(m)
+    # Jab tak jawab na mile, keys aur models ghoomte raho (max ~45 sec)
+    global _gem_key_i
+    n = len(keys)
+    deadline = time.time() + 45
+    rnd = 0
+    while time.time() < deadline:
+        for step in range(n):
+            ki = (_gem_key_i + step) % n
+            key = keys[ki]
+            for model in models:
+                if time.time() >= deadline:
+                    break
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                try:
+                    r = requests.post(url, params={"key": key}, json=body, timeout=10)
+                except Exception as ex:
+                    print(f"gemini net error key#{ki+1}:", model, repr(ex))
+                    continue
+                if r.status_code == 200:
+                    try:
+                        out = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    except Exception:
+                        out = ""
+                    if out:
+                        _gem_key_i = ki
+                        hist.append(("user", f"{user_name}: {text}"))
+                        hist.append(("model", out))
+                        return out[:1900]
+                    continue
+                print(f"gemini error key#{ki+1}:", model, r.status_code, r.text[:200])
+                if r.status_code in (400, 401, 403):
+                    break  # is key mein dikkat, agli key try karo
+        rnd += 1
+        time.sleep(min(2 * rnd, 6))   # thoda ruk ke phir se sab try karo
+    print("gemini: saari keys fail ho gayi")
+    return ""
+
+
+_gem_key_i = 0
 
 
 def gemini_reply(channel_id: int, user_name: str, text: str) -> str:
-    """Jo key set ho wahi use karo: Groq, phir OpenRouter, phir Gemini."""
-    if GROQ_KEY:
-        return groq_reply(channel_id, user_name, text)
-    if OPENROUTER_KEY:
-        return openrouter_reply(channel_id, user_name, text)
     return _gemini_reply_old(channel_id, user_name, text)
 
 
@@ -1169,8 +1129,9 @@ async def on_message(message: discord.Message):
                     reply = await asyncio.to_thread(gemini_reply, message.channel.id, message.author.display_name, t)
                 except Exception as ex:
                     import traceback; traceback.print_exc(); print("ai error:", repr(ex))
-                    reply = "AI mein kuch gadbad ho gayi, dobara try karo."
-            await message.reply(reply, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+                    reply = ""
+            if reply:
+                await message.reply(reply, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         elif not t and mentioned:
             await message.reply("Haan bolo, kya poochna hai?", mention_author=False)
     now = time.time()
@@ -1437,8 +1398,8 @@ async def ask_cmd(interaction: discord.Interaction, question: str):
         reply = await asyncio.to_thread(gemini_reply, interaction.channel_id, interaction.user.display_name, question)
     except Exception as ex:
         print("ask error:", ex)
-        reply = "AI mein kuch gadbad ho gayi, dobara try karo."
-    await interaction.followup.send(reply[:1900], allowed_mentions=discord.AllowedMentions.none())
+        reply = ""
+    await interaction.followup.send((reply or "Hmm, ek baar phir bolo na \U0001F605")[:1900], allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.tree.command(name="ask_reset", description="Is channel ki AI baat-cheet ki yaad mita do")
