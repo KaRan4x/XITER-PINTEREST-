@@ -893,7 +893,7 @@ def _gemini_reply_old(channel_id: int, user_name: str, text: str) -> str:
         "generationConfig": {"maxOutputTokens": 300, "temperature": 0.9},
     }
     models = []
-    for m in ("gemini-2.0-flash-lite", "gemini-2.0-flash", GEMINI_MODEL):
+    for m in (GEMINI_MODEL, "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.0-flash"):
         if m and m not in models:
             models.append(m)
     # Jab tak jawab na mile, keys aur models ghoomte raho (max ~45 sec)
@@ -910,7 +910,7 @@ def _gemini_reply_old(channel_id: int, user_name: str, text: str) -> str:
                     break
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 try:
-                    r = requests.post(url, params={"key": key}, json=body, timeout=10)
+                    r = requests.post(url, params={"key": key}, json=body, timeout=20)
                 except Exception as ex:
                     print(f"gemini net error key#{ki+1}:", model, repr(ex))
                     continue
@@ -925,8 +925,8 @@ def _gemini_reply_old(channel_id: int, user_name: str, text: str) -> str:
                         hist.append(("model", out))
                         return out[:1900]
                     continue
-                print(f"gemini error key#{ki+1}:", model, r.status_code, r.text[:200])
-                if r.status_code in (400, 401, 403):
+                print(f"gemini error key#{ki+1}:", model, r.status_code, r.text[:300])
+                if r.status_code in (401, 403):
                     break  # is key mein dikkat, agli key try karo
         rnd += 1
         time.sleep(min(2 * rnd, 6))   # thoda ruk ke phir se sab try karo
@@ -1130,8 +1130,7 @@ async def on_message(message: discord.Message):
                 except Exception as ex:
                     import traceback; traceback.print_exc(); print("ai error:", repr(ex))
                     reply = ""
-            if reply:
-                await message.reply(reply, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            await message.reply(reply or "Ek second yaar, phir se bolna \U0001F605", mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         elif not t and mentioned:
             await message.reply("Haan bolo, kya poochna hai?", mention_author=False)
     now = time.time()
