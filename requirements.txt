@@ -5,3 +5,5 @@ PyNaCl
 imageio-ffmpeg
 pillow
 aiohttp
+edge-tts
+discord-ext-voice-recv

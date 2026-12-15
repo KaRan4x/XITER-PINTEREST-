@@ -15,6 +15,11 @@ from discord.ext import tasks
 from aiohttp import web
 import requests
 import yt_dlp
+try:
+    import voice_chat
+except Exception as _ve:
+    voice_chat = None
+    print("voice_chat load nahi hua:", repr(_ve))
 
 MAX_BYTES = 24 * 1024 * 1024
 HEADERS = {
@@ -1406,6 +1411,25 @@ async def ask_reset(interaction: discord.Interaction):
     AI_HISTORY.pop(interaction.channel_id, None)
     await interaction.response.send_message("AI ki yaad saaf ho gayi.", ephemeral=True)
 
+
+
+
+@bot.tree.command(name="vcjoin", description="Bot voice channel mein aake sunega, 'pin test' bolo")
+@app_commands.guild_only()
+async def vcjoin_cmd(interaction: discord.Interaction):
+    if voice_chat is None:
+        await interaction.response.send_message("Voice chat abhi chalu nahi hai (library install nahi hui).", ephemeral=True)
+        return
+    await voice_chat.join_and_listen(bot, interaction)
+
+
+@bot.tree.command(name="vcleave", description="Bot voice channel se nikal jaye")
+@app_commands.guild_only()
+async def vcleave_cmd(interaction: discord.Interaction):
+    if voice_chat is None:
+        await interaction.response.send_message("Voice chat chalu nahi hai.", ephemeral=True)
+        return
+    await voice_chat.leave(bot, interaction)
 
 @bot.event
 async def on_ready():
