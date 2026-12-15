@@ -1,10 +1,9 @@
 """
-voice_chat.py  --  bot ke saath voice mein baat karo.
+voice_chat.py  --  bot ke saath voice mein baat karo. (DEBUG version)
 
-Kaise kaam karta hai:
- 1. Koi voice channel mein "pin test" (ya jaisa kuch) bolta hai -> bot us bande ki baat 5 minute tak sunta hai.
- 2. Jab tak wo bolta rehta hai, 5 minute ki ghadi aage badhti rehti hai. 5 min chup = bot band.
- 3. Awaaz -> Gemini (sunna + samajhna + Hinglish jawab) -> edge-tts (bolna).
+Bot join hote hi sabki baat sunta hai (wake word hata diya).
+Awaaz -> Gemini (sunna + samajhna + Hinglish jawab) -> edge-tts (bolna).
+Logs mein "DBG:" wali lines dekho, pata chalega kahan atak raha hai.
 """
 import io
 import re
@@ -21,13 +20,12 @@ import requests
 import edge_tts
 from discord.ext import voice_recv
 
-WAKE_SECS = 5 * 60            # 5 minute
+WAKE_SECS = 5 * 60
 SILENCE_GAP = 1.3             # itni der chup = ek vakya poora
 MIN_SPEECH_SECS = 0.6         # isse chhoti awaaz ignore
 MAX_SPEECH_SECS = 25          # itni lambi awaaz kaat do
 TTS_VOICE = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural")
 
-# "pin test" jaisa kuch bhi: pin/pinn/pen/pink/ping + test/text/taste/tes
 WAKE_RE = re.compile(r"\b(pin+|pen|pink|ping|pinn?e?)\s*(test|text|tes|taste|testing|tast)\b", re.I)
 
 VOICE_PROMPT = (
@@ -58,6 +56,7 @@ def gemini_audio(wav: bytes, awake: bool):
     """Return (heard_text, reply_text). Ek hi call mein sunna + jawab."""
     keys = _keys()
     if not keys:
+        print("DBG: GEMINI_API_KEY set nahi hai!", flush=True)
         return "", ""
     instr = (
         VOICE_PROMPT
@@ -79,17 +78,18 @@ def gemini_audio(wav: bytes, awake: bool):
                 try:
                     r = requests.post(url, params={"key": key}, json=body, timeout=20)
                 except Exception as ex:
-                    print("voice gemini net error:", repr(ex))
+                    print("voice gemini net error:", repr(ex), flush=True)
                     continue
                 if r.status_code == 200:
                     try:
                         out = r.json()["candidates"][0]["content"]["parts"][0]["text"]
                     except Exception:
+                        print("DBG: gemini 200 par text nahi mila:", r.text[:200], flush=True)
                         continue
                     heard = re.search(r"HEARD:\s*(.*)", out)
                     reply = re.search(r"REPLY:\s*(.*)", out, re.S)
                     return (heard.group(1).strip() if heard else ""), (reply.group(1).strip() if reply else "")
-                print("voice gemini error:", model, r.status_code, r.text[:200])
+                print("voice gemini error:", model, r.status_code, r.text[:200], flush=True)
         time.sleep(1)
     return "", ""
 
@@ -103,6 +103,7 @@ class UserSink(voice_recv.AudioSink):
         self.buf = defaultdict(bytearray)
         self.last = {}
         self.decoders = {}
+        self._dbg = 0
 
     def wants_opus(self) -> bool:
         return True   # decode hum khud karenge, try/except ke saath
@@ -113,13 +114,16 @@ class UserSink(voice_recv.AudioSink):
         opus = getattr(data, "opus", None)
         if not opus:
             return
+        if time.time() - self._dbg > 5:
+            self._dbg = time.time()
+            print("DBG: awaaz aa rahi hai from", user.id, flush=True)
         dec = self.decoders.get(user.id)
         if dec is None:
             dec = self.decoders[user.id] = discord.opus.Decoder()
         try:
             pcm = dec.decode(opus, fec=False)
-        except Exception:
-            # corrupted stream: naya decoder banao aur ye tukda chhod do
+        except Exception as ex:
+            print("DBG: decode fail, tukda chhoda:", repr(ex), flush=True)
             self.decoders[user.id] = discord.opus.Decoder()
             return
         if not pcm:
@@ -139,7 +143,7 @@ class VoiceSession:
         self.guild = guild
         self.vc = vc
         self.text = text_channel
-        self.awake = {}          # user_id -> last_active time
+        self.awake = {}
         self.sink = UserSink(self)
         self.busy = False
         self.loop = bot.loop
@@ -148,6 +152,7 @@ class VoiceSession:
     def start(self):
         self.vc.listen(self.sink)
         self._task = self.loop.create_task(self._watch())
+        print("DBG: listening shuru", flush=True)
 
     def stop(self):
         try:
@@ -173,33 +178,30 @@ class VoiceSession:
         pcm = bytes(self.sink.buf.get(uid, b""))
         self.sink.buf[uid] = bytearray()
         secs = len(pcm) / (48000 * 4)
+        print("DBG: vakya poora, lambai", round(secs, 2), "sec", flush=True)
         if secs < MIN_SPEECH_SECS:
+            print("DBG: bahut chhota, ignore", flush=True)
             return
-        now = time.time()
         awake = True   # wake word hata diya: bot hamesha sunta hai
         if self.busy:
+            print("DBG: busy hai, ye vakya chhoda", flush=True)
             return
         self.busy = True
         try:
             wav = pcm_to_wav_bytes(pcm)
             heard, reply = await asyncio.to_thread(gemini_audio, wav, awake)
-            if not awake:
-                if not WAKE_RE.search(heard or ""):
-                    return
-                self.awake[uid] = time.time()
-                if not reply:
-                    reply = "Haan bhai, bol, sun raha hoon."
-            else:
-                self.awake[uid] = time.time()   # bolta raha to ghadi aage
+            print("DBG: heard =", repr(heard), "| reply =", repr(reply), flush=True)
             if reply:
                 await self.speak(reply)
         except Exception as ex:
-            print("voice process error:", repr(ex))
+            print("voice process error:", repr(ex), flush=True)
         finally:
             self.busy = False
 
     async def speak(self, text):
+        print("DBG: bolne ki koshish:", text, flush=True)
         if self.vc.is_playing():
+            print("DBG: pehle se baj raha hai, skip", flush=True)
             return
         path = tempfile.mktemp(suffix=".mp3")
         try:
@@ -208,6 +210,9 @@ class VoiceSession:
             done = asyncio.Event()
             self.vc.play(src, after=lambda e: self.loop.call_soon_threadsafe(done.set))
             await asyncio.wait_for(done.wait(), timeout=40)
+            print("DBG: bol diya", flush=True)
+        except Exception as ex:
+            print("voice speak error:", repr(ex), flush=True)
         finally:
             try:
                 os.remove(path)
@@ -232,7 +237,7 @@ async def join_and_listen(bot, interaction: discord.Interaction):
     try:
         vc = old or await voice.channel.connect(cls=voice_recv.VoiceRecvClient)
     except Exception as ex:
-        print("voice join error:", repr(ex))
+        print("voice join error:", repr(ex), flush=True)
         await interaction.followup.send("Voice channel join nahi ho paya.")
         return
     if guild.id in SESSIONS:
@@ -240,7 +245,7 @@ async def join_and_listen(bot, interaction: discord.Interaction):
     s = VoiceSession(bot, guild, vc, interaction.channel)
     SESSIONS[guild.id] = s
     s.start()
-    await interaction.followup.send("Aa gaya bhai \U0001F3A7 \"pin test\" bolo, phir 5 minute tak sunta rahunga.")
+    await interaction.followup.send("Aa gaya bhai \U0001F3A7 Ab bolo, main sab sunta hoon.")
 
 
 async def leave(bot, interaction: discord.Interaction):
