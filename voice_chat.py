@@ -95,21 +95,36 @@ def gemini_audio(wav: bytes, awake: bool):
 
 
 class UserSink(voice_recv.AudioSink):
-    """Har bande ki awaaz alag jodta hai; chup hone par vakya bhej deta hai."""
+    """Har bande ki awaaz alag jodta hai. Kharab tukda aaye to chhod deta hai, crash nahi hota."""
 
     def __init__(self, session):
         super().__init__()
         self.session = session
         self.buf = defaultdict(bytearray)
         self.last = {}
+        self.decoders = {}
 
     def wants_opus(self) -> bool:
-        return False
+        return True   # decode hum khud karenge, try/except ke saath
 
     def write(self, user, data):
-        if user is None or user.bot or not data.pcm:
+        if user is None or user.bot:
             return
-        self.buf[user.id].extend(data.pcm)
+        opus = getattr(data, "opus", None)
+        if not opus:
+            return
+        dec = self.decoders.get(user.id)
+        if dec is None:
+            dec = self.decoders[user.id] = discord.opus.Decoder()
+        try:
+            pcm = dec.decode(opus, fec=False)
+        except Exception:
+            # corrupted stream: naya decoder banao aur ye tukda chhod do
+            self.decoders[user.id] = discord.opus.Decoder()
+            return
+        if not pcm:
+            return
+        self.buf[user.id].extend(pcm)
         self.last[user.id] = time.time()
         if len(self.buf[user.id]) > 48000 * 4 * MAX_SPEECH_SECS:
             self.session.flush_threadsafe(user.id)
