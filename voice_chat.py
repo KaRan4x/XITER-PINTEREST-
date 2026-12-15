@@ -176,7 +176,7 @@ class VoiceSession:
         if secs < MIN_SPEECH_SECS:
             return
         now = time.time()
-        awake = (now - self.awake.get(uid, 0)) < WAKE_SECS
+        awake = True   # wake word hata diya: bot hamesha sunta hai
         if self.busy:
             return
         self.busy = True
