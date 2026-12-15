@@ -106,28 +106,22 @@ class UserSink(voice_recv.AudioSink):
         self._dbg = 0
 
     def wants_opus(self) -> bool:
-        return True   # decode hum khud karenge, try/except ke saath
+        return False   # library khud decode karti hai (packet order sahi rehta hai)
 
     def write(self, user, data):
         if user is None or user.bot:
             return
-        opus = getattr(data, "opus", None)
-        if not opus:
+        pcm = getattr(data, "pcm", None)
+        if not pcm:
             return
         if time.time() - self._dbg > 5:
             self._dbg = time.time()
-            print("DBG: awaaz aa rahi hai from", user.id, flush=True)
-        dec = self.decoders.get(user.id)
-        if dec is None:
-            dec = self.decoders[user.id] = discord.opus.Decoder()
-        try:
-            pcm = dec.decode(opus, fec=False)
-        except Exception as ex:
-            print("DBG: decode fail, tukda chhoda:", repr(ex), flush=True)
-            self.decoders[user.id] = discord.opus.Decoder()
-            return
-        if not pcm:
-            return
+            try:
+                import audioop
+                level = audioop.rms(bytes(pcm), 2)
+            except Exception:
+                level = -1
+            print("DBG: awaaz aa rahi hai from", user.id, "| tezi =", level, flush=True)
         self.buf[user.id].extend(pcm)
         self.last[user.id] = time.time()
         if len(self.buf[user.id]) > 48000 * 4 * MAX_SPEECH_SECS:
