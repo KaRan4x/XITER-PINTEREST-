@@ -20,6 +20,15 @@ import requests
 import edge_tts
 from discord.ext import voice_recv
 
+# DAVE (Discord ki end-to-end encryption) ke liye patch: iske bina "corrupted stream" aata hai
+try:
+    import voice_recv_dave
+    voice_recv_dave.install()
+    print("DBG: voice_recv_dave install ho gaya", flush=True)
+except Exception as _ex:
+    voice_recv_dave = None
+    print("DBG: voice_recv_dave load nahi hua:", repr(_ex), flush=True)
+
 WAKE_SECS = 5 * 60
 SILENCE_GAP = 1.3             # itni der chup = ek vakya poora
 MIN_SPEECH_SECS = 0.6         # isse chhoti awaaz ignore
