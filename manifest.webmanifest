@@ -2,25 +2,25 @@
   "name": "Bot Control",
   "short_name": "Bot Control",
   "description": "Discord bot ka management app",
-  "start_url": "https://karan4x.github.io/XITER-PINTEREST-/",
-  "scope": "https://karan4x.github.io/XITER-PINTEREST-/",
+  "start_url": "https://xiter.bot4chill.io/",
+  "scope": "https://xiter.bot4chill.io/",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#070b14",
   "theme_color": "#070b14",
   "icons": [
     {
-      "src": "https://karan4x.github.io/XITER-PINTEREST-/icon-192.png",
+      "src": "https://xiter.bot4chill.io/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any maskable"
     },
     {
-      "src": "https://karan4x.github.io/XITER-PINTEREST-/icon-512.png",
+      "src": "https://xiter.bot4chill.io/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
     }
   ],
-  "id": "https://karan4x.github.io/XITER-PINTEREST-/"
+  "id": "https://xiter.bot4chill.io/"
 }

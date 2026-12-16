@@ -27,6 +27,59 @@ from aiohttp import web
 import botcfg
 
 START = time.time()
+
+# ---------------------------------------------------------------- live logs
+# Render ke logs jaisi har print() line yahan bhi jama hoti hai, app mein dikhane ke liye.
+import collections
+import sys
+import threading
+
+LOGS = collections.deque(maxlen=1500)
+_LOG_LOCK = threading.Lock()
+_LOG_SEQ = [0]
+
+
+class _Tee:
+    """stdout/stderr ko pehle jaisa chalne do, aur har line ki copy LOGS mein rakho."""
+
+    def __init__(self, real, name):
+        self._real = real
+        self._name = name
+        self._buf = ""
+
+    def write(self, s):
+        try:
+            self._real.write(s)
+        except Exception:
+            pass
+        try:
+            self._buf += s
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                line = line.rstrip("\r")
+                if line.strip():
+                    with _LOG_LOCK:
+                        _LOG_SEQ[0] += 1
+                        LOGS.append({"i": _LOG_SEQ[0], "t": time.strftime("%H:%M:%S"),
+                                     "e": self._name == "err", "m": line[:600]})
+        except Exception:
+            pass
+        return len(s)
+
+    def flush(self):
+        try:
+            self._real.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, k):
+        return getattr(self._real, k)
+
+
+if not isinstance(sys.stdout, _Tee):
+    sys.stdout = _Tee(sys.stdout, "out")
+    sys.stderr = _Tee(sys.stderr, "err")
+
 ALLOWED_FILES = {"bot.py", "voice_chat.py", "panel.py", "botcfg.py", "requirements.txt", "Procfile"}
 
 try:
@@ -647,6 +700,16 @@ def add_routes(app: web.Application, bot, flush_backup=None):
         out["reply"] = reply
         return web.json_response(out)
 
+    async def api_logs(request):
+        try:
+            since = int(request.query.get("since", "0"))
+        except ValueError:
+            since = 0
+        with _LOG_LOCK:
+            items = [x for x in LOGS if x["i"] > since]
+            last = _LOG_SEQ[0]
+        return web.json_response({"logs": items[-600:], "last": last})
+
     async def manifest(request):
         return web.json_response(MANIFEST, content_type="application/manifest+json")
 
@@ -690,6 +753,7 @@ def add_routes(app: web.Application, bot, flush_backup=None):
     app.router.add_get("/icon-192.png", icon_handler(192))
     app.router.add_get("/icon-512.png", icon_handler(512))
     app.router.add_get("/api/state", guarded(api_state))
+    app.router.add_get("/api/logs", guarded(api_logs))
     app.router.add_post("/api/join", guarded(api_join))
     app.router.add_post("/api/leave", guarded(api_leave))
     app.router.add_post("/api/stop", guarded(api_stop))
@@ -851,6 +915,12 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
 #login{display:none;min-height:80vh;flex-direction:column;justify-content:center}
 #login .card{padding:22px}
 #loginmsg{color:var(--red);font-size:14px;margin-top:10px;min-height:18px}
+
+/* live logs */
+#logbox{background:#05080f;border:1px solid var(--line);border-radius:12px;padding:10px;height:320px;overflow:auto;font:11.5px/1.45 var(--mono);white-space:pre-wrap;word-break:break-word;color:#b9c4d6}
+#logbox .e{color:#ff8a8a}
+#logbox .dbg{color:#8fb8ff}
+#logbox .t{color:#5d6b82;margin-right:6px}
 </style>
 </head>
 <body>
@@ -1051,6 +1121,19 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
     <input id="files" type="file" multiple>
     <div class="gap"></div>
     <button class="btn primary block" id="deploy">Upload karo aur deploy karo</button>
+  </div>
+
+  <div class="card">
+    <h2>live logs (Render jaise)</h2>
+    <div class="row" style="margin-bottom:10px">
+      <button class="btn" id="logpause">Pause</button>
+      <button class="btn" id="logclear">Saaf</button>
+      <button class="btn" id="logcopy">Copy</button>
+    </div>
+    <input id="logfilter" type="text" placeholder="filter: jaise error, PANEL, DBG (khali = sab)">
+    <div class="gap"></div>
+    <div id="logbox">logs aa rahe hain...</div>
+    <div class="note" id="loginfo">Pichle 1500 lines yaad rehti hain. Bot restart hone par purani lines chali jaati hain.</div>
   </div>
 
   <div class="card flat">
@@ -1355,6 +1438,46 @@ const h0=(location.hash||'').slice(1);
 if(['home','voice','control','identity','system'].includes(h0))go(h0);
 if(KEY&&(SAME||API))refresh();else showLogin('');
 setInterval(()=>{if(KEY&&(SAME||API)&&!rec&&document.visibilityState==='visible')refresh()},15000);
+
+/* ---------- live logs ---------- */
+let LOGSEQ=0, LOGPAUSED=false, LOGALL=[];
+function logLine(x){
+  const cls=x.e?'e':(/DBG:/.test(x.m)?'dbg':'');
+  return `<div class="${cls}"><span class="t">${esc(x.t)}</span>${esc(x.m)}</div>`;
+}
+function drawLogs(stick){
+  const q=($('logfilter').value||'').trim().toLowerCase();
+  const rows=q?LOGALL.filter(x=>x.m.toLowerCase().includes(q)):LOGALL;
+  const b=$('logbox');
+  b.innerHTML=rows.length?rows.map(logLine).join(''):'(koi line nahi)';
+  if(stick)b.scrollTop=b.scrollHeight;
+}
+async function pullLogs(){
+  if(LOGPAUSED||!KEY||!(SAME||API))return;
+  if(!document.getElementById('v-system').classList.contains('on'))return;
+  try{
+    const j=await api('/api/logs?since='+LOGSEQ);
+    if(j.last<LOGSEQ){LOGALL=[];LOGSEQ=0;return}   // bot restart hua
+    if(j.logs.length){
+      const b=$('logbox');
+      const atEnd=b.scrollHeight-b.scrollTop-b.clientHeight<40;
+      LOGALL=LOGALL.concat(j.logs).slice(-1500);
+      LOGSEQ=j.last;
+      drawLogs(atEnd);
+    }else if(!LOGALL.length&&LOGSEQ===0){drawLogs(false)}
+  }catch(e){}
+}
+$('logpause').onclick=()=>{LOGPAUSED=!LOGPAUSED;$('logpause').textContent=LOGPAUSED?'Chalao':'Pause'};
+$('logclear').onclick=()=>{LOGALL=[];drawLogs(false)};
+$('logfilter').oninput=()=>drawLogs(true);
+$('logcopy').onclick=async()=>{
+  const q=($('logfilter').value||'').trim().toLowerCase();
+  const rows=(q?LOGALL.filter(x=>x.m.toLowerCase().includes(q)):LOGALL).slice(-300);
+  const txt=rows.map(x=>x.t+' '+x.m).join('\n');
+  try{await navigator.clipboard.writeText(txt);toast('Copy ho gaya','ok')}catch(e){toast('Copy nahi hua','err')}
+};
+setInterval(pullLogs,2500);
+
 </script>
 </body>
 </html>

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#070b14">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="canonical" href="https://karan4x.github.io/XITER-PINTEREST-/">
+<link rel="canonical" href="https://xiter.bot4chill.io/">
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
 <meta name="mobile-web-app-capable" content="yes">
@@ -143,6 +143,12 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
 #login{display:none;min-height:80vh;flex-direction:column;justify-content:center}
 #login .card{padding:22px}
 #loginmsg{color:var(--red);font-size:14px;margin-top:10px;min-height:18px}
+
+/* live logs */
+#logbox{background:#05080f;border:1px solid var(--line);border-radius:12px;padding:10px;height:320px;overflow:auto;font:11.5px/1.45 var(--mono);white-space:pre-wrap;word-break:break-word;color:#b9c4d6}
+#logbox .e{color:#ff8a8a}
+#logbox .dbg{color:#8fb8ff}
+#logbox .t{color:#5d6b82;margin-right:6px}
 </style>
 </head>
 <body>
@@ -343,6 +349,19 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
     <input id="files" type="file" multiple>
     <div class="gap"></div>
     <button class="btn primary block" id="deploy">Upload karo aur deploy karo</button>
+  </div>
+
+  <div class="card">
+    <h2>live logs (Render jaise)</h2>
+    <div class="row" style="margin-bottom:10px">
+      <button class="btn" id="logpause">Pause</button>
+      <button class="btn" id="logclear">Saaf</button>
+      <button class="btn" id="logcopy">Copy</button>
+    </div>
+    <input id="logfilter" type="text" placeholder="filter: jaise error, PANEL, DBG (khali = sab)">
+    <div class="gap"></div>
+    <div id="logbox">logs aa rahe hain...</div>
+    <div class="note" id="loginfo">Pichle 1500 lines yaad rehti hain. Bot restart hone par purani lines chali jaati hain.</div>
   </div>
 
   <div class="card flat">
@@ -648,6 +667,46 @@ const h0=(location.hash||'').slice(1);
 if(['home','voice','control','identity','system'].includes(h0))go(h0);
 if(KEY&&(SAME||API))refresh();else showLogin('');
 setInterval(()=>{if(KEY&&(SAME||API)&&!rec&&document.visibilityState==='visible')refresh()},15000);
+
+/* ---------- live logs ---------- */
+let LOGSEQ=0, LOGPAUSED=false, LOGALL=[];
+function logLine(x){
+  const cls=x.e?'e':(/DBG:/.test(x.m)?'dbg':'');
+  return `<div class="${cls}"><span class="t">${esc(x.t)}</span>${esc(x.m)}</div>`;
+}
+function drawLogs(stick){
+  const q=($('logfilter').value||'').trim().toLowerCase();
+  const rows=q?LOGALL.filter(x=>x.m.toLowerCase().includes(q)):LOGALL;
+  const b=$('logbox');
+  b.innerHTML=rows.length?rows.map(logLine).join(''):'(koi line nahi)';
+  if(stick)b.scrollTop=b.scrollHeight;
+}
+async function pullLogs(){
+  if(LOGPAUSED||!KEY||!(SAME||API))return;
+  if(!document.getElementById('v-system').classList.contains('on'))return;
+  try{
+    const j=await api('/api/logs?since='+LOGSEQ);
+    if(j.last<LOGSEQ){LOGALL=[];LOGSEQ=0;return}   // bot restart hua
+    if(j.logs.length){
+      const b=$('logbox');
+      const atEnd=b.scrollHeight-b.scrollTop-b.clientHeight<40;
+      LOGALL=LOGALL.concat(j.logs).slice(-1500);
+      LOGSEQ=j.last;
+      drawLogs(atEnd);
+    }else if(!LOGALL.length&&LOGSEQ===0){drawLogs(false)}
+  }catch(e){}
+}
+$('logpause').onclick=()=>{LOGPAUSED=!LOGPAUSED;$('logpause').textContent=LOGPAUSED?'Chalao':'Pause'};
+$('logclear').onclick=()=>{LOGALL=[];drawLogs(false)};
+$('logfilter').oninput=()=>drawLogs(true);
+$('logcopy').onclick=async()=>{
+  const q=($('logfilter').value||'').trim().toLowerCase();
+  const rows=(q?LOGALL.filter(x=>x.m.toLowerCase().includes(q)):LOGALL).slice(-300);
+  const txt=rows.map(x=>x.t+' '+x.m).join('\n');
+  try{await navigator.clipboard.writeText(txt);toast('Copy ho gaya','ok')}catch(e){toast('Copy nahi hua','err')}
+};
+setInterval(pullLogs,2500);
+
 </script>
 </body>
 </html>
