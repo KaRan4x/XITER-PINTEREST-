@@ -43,7 +43,7 @@ VOICE_PROMPT = (
     "(kyunki tum bolte ho). Pehle audio ko dhyan se suno aur uska jawab do."
 )
 
-GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest"]
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-flash-lite-latest"]
 
 
 def _keys():

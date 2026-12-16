@@ -88,7 +88,7 @@ try:
 except Exception:
     FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 
-GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest"]
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-flash-lite-latest"]
 
 VOICES = {
     "en-IN-PrabhatNeural": "Prabhat (ladka, Indian English)",
