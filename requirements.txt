@@ -8,4 +8,3 @@ aiohttp
 edge-tts
 davey>=0.2.0
 discord-ext-voice-recv>=0.5.2a179
-git+https://github.com/omarthailand2231/voice-recv-dave

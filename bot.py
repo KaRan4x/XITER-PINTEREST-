@@ -15,11 +15,17 @@ from discord.ext import tasks
 from aiohttp import web
 import requests
 import yt_dlp
+import botcfg
 try:
     import voice_chat
 except Exception as _ve:
     voice_chat = None
     print("voice_chat load nahi hua:", repr(_ve))
+try:
+    import panel as ctrl_panel
+except Exception as _pe:
+    ctrl_panel = None
+    print("panel load nahi hua:", repr(_pe))
 
 MAX_BYTES = 24 * 1024 * 1024
 HEADERS = {
@@ -606,6 +612,7 @@ async def send_backup(channel):
         "autopost": list(AUTOPOST_CHANNELS),
         "sent": list(SENT),
         "backup_channel": BACKUP_CHANNEL,
+        "cfg": botcfg.CFG,
     }
     data = json.dumps(payload).encode()
     await channel.send(
@@ -636,6 +643,8 @@ async def restore_from_backup():
                 save_channels(list(AUTOPOST_CHANNELS))
                 for k in d.get("sent", []):
                     mark_sent(k)
+                if d.get("cfg"):
+                    botcfg.restore(d["cfg"])
                 print("Backup restore ho gaya:", m.created_at)
                 return
     except Exception as e:
@@ -643,6 +652,15 @@ async def restore_from_backup():
 
 
 _dirty = {"v": False}
+botcfg.on_change = lambda: _dirty.__setitem__("v", True)
+
+
+async def _flush_backup():
+    """Restart / code update se pehle abhi ka backup bhej do."""
+    if not BACKUP_CHANNEL:
+        return
+    ch = bot.get_channel(BACKUP_CHANNEL) or await bot.fetch_channel(BACKUP_CHANNEL)
+    await send_backup(ch)
 
 
 @tasks.loop(minutes=5)
@@ -946,13 +964,28 @@ def gemini_reply(channel_id: int, user_name: str, text: str) -> str:
     return _gemini_reply_old(channel_id, user_name, text)
 
 
+class GuardTree(app_commands.CommandTree):
+    """Har slash command se pehle maintenance / feature-off check."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        name = interaction.command.name if interaction.command else ""
+        msg = botcfg.check(name)
+        if msg:
+            try:
+                await interaction.response.send_message(msg, ephemeral=True)
+            except Exception:
+                pass
+            return False
+        return True
+
+
 class PinBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = False
         super().__init__(intents=intents)
-        self.tree = app_commands.CommandTree(self)
+        self.tree = GuardTree(self)
 
     async def setup_hook(self):
         await self.tree.sync()
@@ -961,8 +994,10 @@ class PinBot(discord.Client):
         backup_loop.change_interval(hours=BACKUP_HOURS)
         backup_loop.start()
         dirty_backup_loop.start()
-        app = web.Application()
+        app = web.Application(client_max_size=20 * 1024 * 1024)
         app.router.add_get("/", lambda request: web.Response(text="Bot chal raha hai"))
+        if ctrl_panel is not None:
+            ctrl_panel.add_routes(app, self, flush_backup=_flush_backup)
         runner = web.AppRunner(app)
         await runner.setup()
         port = int(os.environ.get("PORT", "10000"))
@@ -998,6 +1033,8 @@ async def pinterest(interaction: discord.Interaction, link: str):
 
 @tasks.loop(minutes=30)
 async def autopost():
+    if not botcfg.on("autopost"):
+        return
     for cid in list(AUTOPOST_CHANNELS):
         try:
             ch = bot.get_channel(cid) or await bot.fetch_channel(cid)
@@ -1111,16 +1148,27 @@ async def nuke(interaction: discord.Interaction):
     await new_ch.send("Channel nuke ho gaya. Saaf!", delete_after=10)
 
 
+_maint_note = {}
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
+        return
+    if botcfg.maint_active():
+        if bot.user and bot.user in message.mentions and time.time() - _maint_note.get(message.channel.id, 0) > 60:
+            _maint_note[message.channel.id] = time.time()
+            try:
+                await message.reply(botcfg.maint_message(), mention_author=False)
+            except Exception:
+                pass
         return
     # --- AI: bot ko tag kiya to jawab do, phir 10 min tak bina tag ke bhi ---
     nowt = time.time()
     ses_key = (message.channel.id, message.author.id)
     mentioned = bool(bot.user and bot.user in message.mentions)
     in_session = nowt - _ai_session.get(ses_key, 0) < AI_SESSION_SECS
-    if mentioned or in_session:
+    if botcfg.on("ai") and (mentioned or in_session):
         t = message.content
         if bot.user:
             t = t.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "")
@@ -1138,6 +1186,8 @@ async def on_message(message: discord.Message):
             await message.reply(reply or "Ek second yaar, phir se bolna \U0001F605", mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         elif not t and mentioned:
             await message.reply("Haan bolo, kya poochna hai?", mention_author=False)
+    if not botcfg.on("xp"):
+        return
     now = time.time()
     key = (message.guild.id, message.author.id)
     if now - _last_xp.get(key, 0) < XP_COOLDOWN:
