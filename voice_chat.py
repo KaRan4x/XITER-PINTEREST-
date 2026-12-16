@@ -29,6 +29,13 @@ except Exception as _ex:
     voice_recv_dave = None
     print("DBG: voice_recv_dave load nahi hua:", repr(_ex), flush=True)
 
+try:
+    import imageio_ffmpeg
+    FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    import shutil as _sh
+    FFMPEG_EXE = _sh.which("ffmpeg") or "ffmpeg"
+
 WAKE_SECS = 5 * 60
 SILENCE_GAP = 1.3             # itni der chup = ek vakya poora
 MIN_SPEECH_SECS = 0.6         # isse chhoti awaaz ignore
@@ -209,9 +216,13 @@ class VoiceSession:
         path = tempfile.mktemp(suffix=".mp3")
         try:
             await edge_tts.Communicate(text, TTS_VOICE).save(path)
-            src = discord.FFmpegPCMAudio(path)
+            src = discord.FFmpegPCMAudio(path, executable=FFMPEG_EXE)
             done = asyncio.Event()
-            self.vc.play(src, after=lambda e: self.loop.call_soon_threadsafe(done.set))
+            def _after(e):
+                if e:
+                    print("voice play error:", repr(e), flush=True)
+                self.loop.call_soon_threadsafe(done.set)
+            self.vc.play(src, after=_after)
             await asyncio.wait_for(done.wait(), timeout=40)
             print("DBG: bol diya", flush=True)
         except Exception as ex:
