@@ -1,7 +1,7 @@
 """
-botcfg.py  --  bot ki settings (maintenance, feature on/off). App (panel) se badalti hain.
+botcfg.py  --  Bot settings (maintenance, feature toggles), managed from the control panel.
 
-File mein save hoti hain aur backup mein bhi jaati hain, isliye Render restart ke baad bhi yaad rehti hain.
+Settings are saved to a file and included in backups, so they survive Render restarts.
 """
 import json
 import os
@@ -9,18 +9,18 @@ import time
 
 CFG_FILE = "bot_settings.json"
 
-# feature id -> app mein dikhne wala naam
+# feature id -> display name shown in the panel
 FEATURES = {
-    "ai": "AI chat (/ask aur bot ko tag karke baat)",
-    "xp": "XP aur level (rank, leaderboard)",
-    "music": "Music (/play, /skip ...)",
-    "media": "Pinterest, meme, funny, shayari, search",
-    "autopost": "Autopost (auto meme/shayari)",
-    "voice": "Voice (/vcjoin, /vcleave)",
-    "nuke": "/nuke (channel saaf)",
+    "ai": "AI chat (/ask and mentioning the bot)",
+    "xp": "XP and levels (rank, leaderboard)",
+    "music": "Music (/play, /skip, ...)",
+    "media": "Media (Pinterest, memes, jokes, search)",
+    "autopost": "Autopost (automatic memes and jokes)",
+    "voice": "Voice chat (/vcjoin, /vcleave)",
+    "nuke": "/nuke (clear channel)",
 }
 
-# slash command ka naam -> feature id
+# slash command name -> feature id
 FEATURE_OF = {
     "ask": "ai", "ask_reset": "ai",
     "rank": "xp", "leaderboard": "xp", "givexp": "xp", "removexp": "xp",
@@ -34,14 +34,14 @@ FEATURE_OF = {
     "nuke": "nuke",
 }
 
-# ye commands maintenance mein bhi chalti hain (backup kabhi band nahi hona chahiye)
+# These commands keep working during maintenance (backups must never be blocked)
 ALWAYS = {"backup_here", "backup_now"}
 
-DEFAULT_MSG = "Bot abhi maintenance par hai \U0001F527 Thodi der baad try karo."
+DEFAULT_MSG = "The bot is under maintenance \U0001F527 Please try again shortly."
 
 CFG = {
     "maintenance": False,
-    "maint_until": 0,          # 0 = jab tak haath se band na karo
+    "maint_until": 0,          # 0 = until turned off manually
     "maint_msg": DEFAULT_MSG,
     "features": {k: True for k in FEATURES},
     "voice": None,
@@ -51,7 +51,7 @@ CFG = {
     "activity_text": "",
 }
 FILE_EXISTED = False
-on_change = None   # bot.py yahan backup "dirty" karne wala function rakhta hai
+on_change = None   # bot.py stores its backup "dirty" callback here
 
 
 def _merge(d: dict):
@@ -91,7 +91,7 @@ def save():
 
 
 def restore(d: dict):
-    """Backup se settings wapas lo, sirf tab jab local file nahi hai (Render wipe ke baad)."""
+    """Restore settings from a backup, only when the local file is missing (after a Render wipe)."""
     if FILE_EXISTED:
         return
     _merge(d)
@@ -100,7 +100,7 @@ def restore(d: dict):
             json.dump(CFG, f)
     except Exception:
         pass
-    print("botcfg: settings backup se wapas aayi", flush=True)
+    print("botcfg: settings restored from backup", flush=True)
 
 
 def maint_active() -> bool:
@@ -116,7 +116,7 @@ def maint_active() -> bool:
 
 
 def maint_left() -> int:
-    """Kitne second baaki (0 = koi timer nahi)."""
+    """Seconds remaining (0 = no timer)."""
     until = CFG.get("maint_until") or 0
     return max(0, int(until - time.time())) if until else 0
 
@@ -125,24 +125,24 @@ def maint_message() -> str:
     msg = (CFG.get("maint_msg") or DEFAULT_MSG).strip()
     left = maint_left()
     if left:
-        msg += f" (lagbhag {max(1, round(left / 60))} minute)"
+        msg += f" (about {max(1, round(left / 60))} min left)"
     return msg
 
 
 def on(feature: str) -> bool:
-    """Ye feature abhi chalna chahiye?"""
+    """Should this feature be running right now?"""
     return (not maint_active()) and CFG["features"].get(feature, True)
 
 
 def check(command_name: str):
-    """Command roki jaani hai to user ko dikhane wala message do, warna None."""
+    """Return the message to show the user if the command is blocked, else None."""
     if command_name in ALWAYS:
         return None
     if maint_active():
         return maint_message()
     f = FEATURE_OF.get(command_name)
     if f and not CFG["features"].get(f, True):
-        return f"Ye feature abhi band hai ({FEATURES[f]})."
+        return f"This feature is currently turned off ({FEATURES[f]})."
     return None
 
 
