@@ -1,9 +1,9 @@
 """
-voice_chat.py  --  bot ke saath voice mein baat karo. (DEBUG version)
+voice_chat.py  --  Talk to the bot in a voice channel. (DEBUG version)
 
-Bot join hote hi sabki baat sunta hai (wake word hata diya).
-Awaaz -> Gemini (sunna + samajhna + Hinglish jawab) -> edge-tts (bolna).
-Logs mein "DBG:" wali lines dekho, pata chalega kahan atak raha hai.
+The bot listens to everyone as soon as it joins (no wake word).
+Speech -> Gemini (listen + understand + reply) -> edge-tts (speak).
+Check the "DBG:" lines in the logs to see where things get stuck.
 """
 import io
 import re
@@ -20,34 +20,29 @@ import requests
 import edge_tts
 from discord.ext import voice_recv
 
-# DAVE (Discord ki end-to-end encryption) ke liye patch: iske bina "corrupted stream" aata hai
+# Patch for DAVE (Discord end-to-end encryption); without it a "corrupted stream" error appears
 try:
     import voice_recv_dave
     voice_recv_dave.install()
-    print("DBG: voice_recv_dave install ho gaya", flush=True)
+    print("DBG: voice_recv_dave installed", flush=True)
 except Exception as _ex:
     voice_recv_dave = None
-    print("DBG: voice_recv_dave load nahi hua:", repr(_ex), flush=True)
-
-try:
-    import imageio_ffmpeg
-    FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
-except Exception:
-    import shutil as _sh
-    FFMPEG_EXE = _sh.which("ffmpeg") or "ffmpeg"
+    print("DBG: voice_recv_dave failed to load:", repr(_ex), flush=True)
 
 WAKE_SECS = 5 * 60
-SILENCE_GAP = 1.3             # itni der chup = ek vakya poora
-MIN_SPEECH_SECS = 0.6         # isse chhoti awaaz ignore
-MAX_SPEECH_SECS = 25          # itni lambi awaaz kaat do
+SILENCE_GAP = 1.3             # this much silence = sentence finished
+MIN_SPEECH_SECS = 0.6         # ignore audio shorter than this
+MAX_SPEECH_SECS = 25          # cut off audio longer than this
 TTS_VOICE = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural")
 
 WAKE_RE = re.compile(r"\b(pin+|pen|pink|ping|pinn?e?)\s*(test|text|tes|taste|testing|tast)\b", re.I)
 
 VOICE_PROMPT = (
-    "Tum ek dost jaisa voice bot ho, Hinglish mein (Hindi+English, Roman script) bolo, "
-    "bhaichare wala, befikri aur apnapan wala lehja, 1-2 chhote vakya, emoji mat likho "
-    "(kyunki tum bolte ho). Pehle audio ko dhyan se suno aur uska jawab do."
+    "You are a friendly voice bot with a warm, carefree, bhai-bhai kind of tone. "
+    "Always reply in the same language the speaker uses, whatever it is: English, Hindi, Marathi, "
+    "Gujarati, Punjabi or any other. If they speak Hindi or Hinglish, reply in Hinglish (Roman script). "
+    "Keep it to 1-2 short sentences and do not use emojis, because your reply is spoken aloud. "
+    "Listen to the audio carefully and answer it."
 )
 
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-flash-lite-latest"]
@@ -69,15 +64,15 @@ def pcm_to_wav_bytes(pcm: bytes) -> bytes:
 
 
 def gemini_audio(wav: bytes, awake: bool):
-    """Return (heard_text, reply_text). Ek hi call mein sunna + jawab."""
+    """Return (heard_text, reply_text): listening and replying in a single call."""
     keys = _keys()
     if not keys:
-        print("DBG: GEMINI_API_KEY set nahi hai!", flush=True)
+        print("DBG: GEMINI_API_KEY is not set!", flush=True)
         return "", ""
     instr = (
         VOICE_PROMPT
-        + "\n\nOutput EXACTLY in 2 lines:\nHEARD: <jo tumne suna, shabdon mein>\nREPLY: <tumhara chhota jawab>"
-        + ("" if awake else "\nAgar audio mein 'pin test' jaisa kuch na ho to REPLY khali chhodo.")
+        + "\n\nOutput EXACTLY in 2 lines:\nHEARD: <what you heard, in words>\nREPLY: <your short reply>"
+        + ("" if awake else "\nIf the audio has no clear speech, leave REPLY empty.")
     )
     body = {
         "contents": [{"role": "user", "parts": [
@@ -94,13 +89,13 @@ def gemini_audio(wav: bytes, awake: bool):
                 try:
                     r = requests.post(url, params={"key": key}, json=body, timeout=20)
                 except Exception as ex:
-                    print("voice gemini net error:", repr(ex), flush=True)
+                    print("voice gemini network error:", repr(ex), flush=True)
                     continue
                 if r.status_code == 200:
                     try:
                         out = r.json()["candidates"][0]["content"]["parts"][0]["text"]
                     except Exception:
-                        print("DBG: gemini 200 par text nahi mila:", r.text[:200], flush=True)
+                        print("DBG: gemini returned 200 but no text:", r.text[:200], flush=True)
                         continue
                     heard = re.search(r"HEARD:\s*(.*)", out)
                     reply = re.search(r"REPLY:\s*(.*)", out, re.S)
@@ -111,7 +106,7 @@ def gemini_audio(wav: bytes, awake: bool):
 
 
 class UserSink(voice_recv.AudioSink):
-    """Har bande ki awaaz alag jodta hai. Kharab tukda aaye to chhod deta hai, crash nahi hota."""
+    """Collects each user's audio separately. Drops corrupted chunks instead of crashing."""
 
     def __init__(self, session):
         super().__init__()
@@ -122,7 +117,7 @@ class UserSink(voice_recv.AudioSink):
         self._dbg = 0
 
     def wants_opus(self) -> bool:
-        return False   # library khud decode karti hai (packet order sahi rehta hai)
+        return False   # the library decodes itself (keeps packet order correct)
 
     def write(self, user, data):
         if user is None or user.bot:
@@ -137,7 +132,7 @@ class UserSink(voice_recv.AudioSink):
                 level = audioop.rms(bytes(pcm), 2)
             except Exception:
                 level = -1
-            print("DBG: awaaz aa rahi hai from", user.id, "| tezi =", level, flush=True)
+            print("DBG: receiving audio from", user.id, "| level =", level, flush=True)
         self.buf[user.id].extend(pcm)
         self.last[user.id] = time.time()
         if len(self.buf[user.id]) > 48000 * 4 * MAX_SPEECH_SECS:
@@ -162,7 +157,7 @@ class VoiceSession:
     def start(self):
         self.vc.listen(self.sink)
         self._task = self.loop.create_task(self._watch())
-        print("DBG: listening shuru", flush=True)
+        print("DBG: listening started", flush=True)
 
     def stop(self):
         try:
@@ -188,13 +183,13 @@ class VoiceSession:
         pcm = bytes(self.sink.buf.get(uid, b""))
         self.sink.buf[uid] = bytearray()
         secs = len(pcm) / (48000 * 4)
-        print("DBG: vakya poora, lambai", round(secs, 2), "sec", flush=True)
+        print("DBG: utterance complete, length", round(secs, 2), "sec", flush=True)
         if secs < MIN_SPEECH_SECS:
-            print("DBG: bahut chhota, ignore", flush=True)
+            print("DBG: too short, ignored", flush=True)
             return
-        awake = True   # wake word hata diya: bot hamesha sunta hai
+        awake = True   # no wake word: the bot always listens
         if self.busy:
-            print("DBG: busy hai, ye vakya chhoda", flush=True)
+            print("DBG: busy, skipping this utterance", flush=True)
             return
         self.busy = True
         try:
@@ -209,22 +204,18 @@ class VoiceSession:
             self.busy = False
 
     async def speak(self, text):
-        print("DBG: bolne ki koshish:", text, flush=True)
+        print("DBG: trying to speak:", text, flush=True)
         if self.vc.is_playing():
-            print("DBG: pehle se baj raha hai, skip", flush=True)
+            print("DBG: already playing, skipped", flush=True)
             return
         path = tempfile.mktemp(suffix=".mp3")
         try:
             await edge_tts.Communicate(text, TTS_VOICE).save(path)
-            src = discord.FFmpegPCMAudio(path, executable=FFMPEG_EXE)
+            src = discord.FFmpegPCMAudio(path)
             done = asyncio.Event()
-            def _after(e):
-                if e:
-                    print("voice play error:", repr(e), flush=True)
-                self.loop.call_soon_threadsafe(done.set)
-            self.vc.play(src, after=_after)
+            self.vc.play(src, after=lambda e: self.loop.call_soon_threadsafe(done.set))
             await asyncio.wait_for(done.wait(), timeout=40)
-            print("DBG: bol diya", flush=True)
+            print("DBG: finished speaking", flush=True)
         except Exception as ex:
             print("voice speak error:", repr(ex), flush=True)
         finally:
@@ -240,7 +231,7 @@ SESSIONS = {}   # guild_id -> VoiceSession
 async def join_and_listen(bot, interaction: discord.Interaction):
     voice = getattr(interaction.user, "voice", None)
     if not voice or not voice.channel:
-        await interaction.response.send_message("Pehle kisi voice channel mein jao.", ephemeral=True)
+        await interaction.response.send_message("Please join a voice channel first.", ephemeral=True)
         return
     guild = interaction.guild
     await interaction.response.defer(thinking=True)
@@ -252,14 +243,14 @@ async def join_and_listen(bot, interaction: discord.Interaction):
         vc = old or await voice.channel.connect(cls=voice_recv.VoiceRecvClient)
     except Exception as ex:
         print("voice join error:", repr(ex), flush=True)
-        await interaction.followup.send("Voice channel join nahi ho paya.")
+        await interaction.followup.send("Could not join the voice channel.")
         return
     if guild.id in SESSIONS:
         SESSIONS[guild.id].stop()
     s = VoiceSession(bot, guild, vc, interaction.channel)
     SESSIONS[guild.id] = s
     s.start()
-    await interaction.followup.send("Aa gaya bhai \U0001F3A7 Ab bolo, main sab sunta hoon.")
+    await interaction.followup.send("I'm in \U0001F3A7 Go ahead, I'm listening.")
 
 
 async def leave(bot, interaction: discord.Interaction):
@@ -269,4 +260,4 @@ async def leave(bot, interaction: discord.Interaction):
     vc = interaction.guild.voice_client
     if vc:
         await vc.disconnect(force=True)
-    await interaction.response.send_message("Chalta hoon bhai \U0001F44B")
+    await interaction.response.send_message("Leaving the voice channel \U0001F44B")
