@@ -1,16 +1,17 @@
 """
-panel.py  --  bot ka control app (phone ke browser se khulta hai).
+panel.py  --  Bot control panel (opens in your phone browser).
 
-Tum app mein bolte ho -> Gemini samajhta aur jawab deta hai -> bot wo jawab
-Discord voice channel mein bolta hai. Discord se sunne wala kharab hissa use nahi hota.
+You speak in the app -> Gemini understands and replies -> the bot speaks the reply
+in the Discord voice channel. Listening inside Discord itself is not used.
 
-Khulne ka address:  https://<tumhari-render-service>.onrender.com/panel
-Zaroori: Render Environment mein PANEL_PASSWORD daalo (apna koi bhi password).
-Maintenance, feature on/off aur code update bhi isi app se hota hai.
+Address:  https://<your-render-service>.onrender.com/panel
+Required: set PANEL_PASSWORD in the Render environment (any password you choose).
+Maintenance, feature toggles, messaging and code updates are all managed from this app.
 """
 import asyncio
 import base64
 import hmac
+import io
 import math
 import os
 import re
@@ -29,7 +30,7 @@ import botcfg
 START = time.time()
 
 # ---------------------------------------------------------------- live logs
-# Render ke logs jaisi har print() line yahan bhi jama hoti hai, app mein dikhane ke liye.
+# Every print() line, like Render logs, is also collected here to display in the app.
 import collections
 import sys
 import threading
@@ -40,7 +41,7 @@ _LOG_SEQ = [0]
 
 
 class _Tee:
-    """stdout/stderr ko pehle jaisa chalne do, aur har line ki copy LOGS mein rakho."""
+    """Let stdout/stderr work as usual and keep a copy of every line in LOGS."""
 
     def __init__(self, real, name):
         self._real = real
@@ -91,29 +92,30 @@ except Exception:
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-flash-lite-latest"]
 
 VOICES = {
-    "en-IN-PrabhatNeural": "Prabhat (ladka, Indian English)",
-    "en-IN-NeerjaNeural": "Neerja (ladki, Indian English)",
-    "hi-IN-MadhurNeural": "Madhur (ladka, Hindi)",
-    "hi-IN-SwaraNeural": "Swara (ladki, Hindi)",
+    "en-IN-PrabhatNeural": "Prabhat (male, Indian English)",
+    "en-IN-NeerjaNeural": "Neerja (female, Indian English)",
+    "hi-IN-MadhurNeural": "Madhur (male, Hindi)",
+    "hi-IN-SwaraNeural": "Swara (female, Hindi)",
 }
 
 DEFAULT_PERSONA = (
-    "Tum ek dost jaisa voice bot ho. Hinglish (Hindi+English, Roman script) mein bolo, "
-    "bhaichare wala, befikri aur apnapan wala lehja, sirf 1-2 chhote vakya. "
-    "Emoji ya markdown mat likho, kyunki tum bolte ho."
+    "You are a friendly voice bot with a warm, carefree, bhai-bhai kind of tone. "
+    "Always reply in the same language the speaker uses, whatever it is: English, Hindi, Marathi, "
+    "Gujarati, Punjabi or any other. If they speak Hindi or Hinglish, reply in Hinglish (Roman script). "
+    "Use only 1-2 short sentences. Do not use emojis or markdown, because your reply is spoken aloud."
 )
 
 STATE = {
     "voice": os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural"),
     "persona": DEFAULT_PERSONA,
-    "history": [],   # [(role, text)] role = "user" ya "model"
+    "history": [],   # [(role, text)] role = "user" or "model"
 }
 if STATE["voice"] not in VOICES:
     STATE["voice"] = "en-IN-PrabhatNeural"
 
 AUDIO_INSTR = (
-    "Is audio ko dhyan se suno aur uska jawab do.\n"
-    "Output EXACTLY 2 lines:\nHEARD: <jo tumne suna, shabdon mein>\nREPLY: <tumhara chhota jawab>"
+    "Listen to this audio carefully and reply to it.\n"
+    "Output EXACTLY 2 lines:\nHEARD: <what you heard, in words>\nREPLY: <your short reply>"
 )
 
 
@@ -124,10 +126,10 @@ def _keys():
 
 
 def gemini_call(parts):
-    """Gemini ko bhejo, text wapas lo. Galti par Exception."""
+    """Send to Gemini and return the text. Raises an exception on failure."""
     keys = _keys()
     if not keys:
-        raise RuntimeError("GEMINI_API_KEY Render mein set nahi hai")
+        raise RuntimeError("GEMINI_API_KEY is not set in Render")
     contents = [{"role": r, "parts": [{"text": t}]} for r, t in STATE["history"]]
     contents.append({"role": "user", "parts": parts})
     body = {
@@ -135,7 +137,7 @@ def gemini_call(parts):
         "contents": contents,
         "generationConfig": {"maxOutputTokens": 600, "temperature": 0.8},
     }
-    last = "koi jawab nahi"
+    last = "no response"
     deadline = time.time() + 30
     while time.time() < deadline:
         for key in keys:
@@ -144,7 +146,7 @@ def gemini_call(parts):
                 try:
                     r = requests.post(url, params={"key": key}, json=body, timeout=25)
                 except Exception as ex:
-                    last = "net error: " + repr(ex)[:100]
+                    last = "network error: " + repr(ex)[:100]
                     print("PANEL gemini", last, flush=True)
                     continue
                 if r.status_code == 200:
@@ -152,12 +154,12 @@ def gemini_call(parts):
                         ps = r.json()["candidates"][0]["content"]["parts"]
                         text = "".join(p.get("text", "") for p in ps if not p.get("thought"))
                     except Exception:
-                        last = "gemini 200 par text nahi mila"
+                        last = "gemini returned 200 but no text"
                         print("PANEL", last, r.text[:200], flush=True)
                         continue
                     if text.strip():
                         return text.strip()
-                    last = "gemini ne khali jawab diya"
+                    last = "gemini returned an empty reply"
                     continue
                 last = f"gemini {model} error {r.status_code}"
                 print("PANEL", last, r.text[:200], flush=True)
@@ -185,7 +187,7 @@ def to_wav(data: bytes, mime: str) -> bytes:
         )
         if p.returncode != 0 or not os.path.exists(dst):
             tail = p.stderr.decode(errors="ignore")[-150:]
-            raise RuntimeError("awaaz convert nahi hui: " + tail)
+            raise RuntimeError("audio conversion failed: " + tail)
         with open(dst, "rb") as f:
             return f.read()
     finally:
@@ -204,7 +206,7 @@ def clean_tts(text: str) -> str:
 
 async def tts_bytes(text: str, voice: str) -> bytes:
     if not text:
-        raise RuntimeError("bolne ke liye text khali hai")
+        raise RuntimeError("there is no text to speak")
     path = tempfile.mktemp(suffix=".mp3")
     try:
         await edge_tts.Communicate(text, voice).save(path)
@@ -255,7 +257,7 @@ _ICONS = {}
 
 
 def make_icon(size: int) -> bytes:
-    """App ka icon (PNG) khud bana do, koi alag file nahi chahiye."""
+    """Generate the app icon (PNG) on the fly, no separate file needed."""
     if size in _ICONS:
         return _ICONS[size]
     import io
@@ -281,7 +283,7 @@ def make_icon(size: int) -> bytes:
 MANIFEST = {
     "name": "Bot Control",
     "short_name": "Bot Control",
-    "description": "Discord bot ka management app",
+    "description": "Discord bot management app",
     "start_url": "/panel",
     "scope": "/",
     "display": "standalone",
@@ -300,7 +302,7 @@ self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', e => {
   if (e.request.mode === 'navigate') {
     e.respondWith(fetch(e.request).catch(() => new Response(
-      'Server so raha hai ya restart ho raha hai. 1-2 minute baad dobara kholo.',
+      'The server is waking up or restarting. Please reopen in 1-2 minutes.',
       {headers: {'Content-Type': 'text/plain; charset=utf-8'}})));
   }
 });
@@ -324,7 +326,7 @@ def _gh(method, url, token, **kw):
 
 
 def gh_commit_files(repo: str, token: str, files: dict, message: str) -> str:
-    """Saari files ek hi commit mein GitHub par daalo (Render ek baar deploy karega)."""
+    """Push all files to GitHub in a single commit (Render deploys once)."""
     api = f"https://api.github.com/repos/{repo}"
     branch = os.environ.get("GITHUB_BRANCH", "").strip() or _gh("GET", api, token)["default_branch"]
     head = _gh("GET", f"{api}/git/ref/heads/{branch}", token)["object"]["sha"]
@@ -345,7 +347,7 @@ def gh_commit_files(repo: str, token: str, files: dict, message: str) -> str:
 def add_routes(app: web.Application, bot, flush_backup=None):
     lock = asyncio.Lock()
 
-    # pichli saved awaaz / persona wapas lo
+    # restore the previously saved voice / persona
     if botcfg.CFG.get("voice") in VOICES:
         STATE["voice"] = botcfg.CFG["voice"]
     if botcfg.CFG.get("persona"):
@@ -392,7 +394,7 @@ def add_routes(app: web.Application, bot, flush_backup=None):
     asyncio.get_running_loop().create_task(presence_loop())
 
     def _dmsg(ex):
-        return (getattr(ex, "text", None) or str(ex) or "kuch gadbad")[:160]
+        return (getattr(ex, "text", None) or str(ex) or "something went wrong")[:160]
 
     def find_vc():
         for vc in bot.voice_clients:
@@ -410,6 +412,7 @@ def add_routes(app: web.Application, bot, flush_backup=None):
                 "name": g.name,
                 "nick": g.me.nick if g.me else None,
                 "channels": [{"id": str(c.id), "name": c.name} for c in chs],
+                "text_channels": [{"id": str(c.id), "name": c.name} for c in g.text_channels],
             })
         conn = None
         if vc:
@@ -434,7 +437,7 @@ def add_routes(app: web.Application, bot, flush_backup=None):
                 {"label": "Gemini key", "ok": bool(_keys())},
                 {"label": "ffmpeg", "ok": ff_ok},
                 {"label": "GitHub update", "ok": gh_ok},
-                {"label": "voice mein", "ok": vc is not None},
+                {"label": "in voice", "ok": vc is not None},
             ],
             "guilds": guilds,
             "connected": conn,
@@ -464,22 +467,22 @@ def add_routes(app: web.Application, bot, flush_backup=None):
             pw = os.environ.get("PANEL_PASSWORD", "")
             if not pw:
                 return web.json_response(
-                    {"error": "Render Environment mein PANEL_PASSWORD set karo"}, status=503)
+                    {"error": "Set PANEL_PASSWORD in the Render environment"}, status=503)
             key = request.headers.get("X-Key", "")
             if not hmac.compare_digest(key.encode(), pw.encode()):
                 await asyncio.sleep(1.5)
-                return web.json_response({"error": "password galat"}, status=401)
+                return web.json_response({"error": "wrong password"}, status=401)
             try:
                 return await fn(request)
             except web.HTTPException:
                 raise
             except Exception as ex:
                 print("PANEL error:", repr(ex), flush=True)
-                return web.json_response({"error": str(ex)[:200] or "kuch gadbad"}, status=500)
+                return web.json_response({"error": str(ex)[:200] or "something went wrong"}, status=500)
         return inner
 
     async def deliver(reply: str, want_app_audio: bool):
-        """Jawab ko awaaz bana ke Discord mein bajao (aur chaaho to app ko bhi bhejo)."""
+        """Turn the reply into speech and play it in Discord (and optionally send it to the app)."""
         mp3 = await tts_bytes(clean_tts(reply), STATE["voice"])
         out = {"spoken": False}
         vc = find_vc()
@@ -500,7 +503,7 @@ def add_routes(app: web.Application, bot, flush_backup=None):
         d = await request.json()
         ch = bot.get_channel(int(d.get("channel_id", 0)))
         if ch is None or not hasattr(ch, "connect"):
-            return web.json_response({"error": "channel nahi mila"}, status=400)
+            return web.json_response({"error": "channel not found"}, status=400)
         vc = ch.guild.voice_client
         if vc and vc.is_connected():
             if vc.channel.id != ch.id:
@@ -571,43 +574,43 @@ def add_routes(app: web.Application, bot, flush_backup=None):
     async def api_identity(request):
         d = await request.json()
         if not bot.user:
-            return web.json_response({"error": "bot abhi ready nahi hai"}, status=503)
+            return web.json_response({"error": "the bot is not ready yet"}, status=503)
         notes = []
         name = (d.get("username") or "").strip()
         if name and name != bot.user.name:
             try:
                 if not 2 <= len(name) <= 32:
-                    raise ValueError("naam 2 se 32 akshar ka rakho")
+                    raise ValueError("the name must be 2 to 32 characters long")
                 await bot.user.edit(username=name)
-                notes.append("ok: bot ka naam badal gaya")
+                notes.append("ok: bot name updated")
             except Exception as ex:
-                notes.append("galti: naam nahi badla. " + _dmsg(ex))
+                notes.append("error: name was not changed. " + _dmsg(ex))
         b64 = d.get("avatar_b64")
         if b64:
             try:
                 raw = base64.b64decode(b64)
                 if not raw or len(raw) > 8_000_000:
-                    raise ValueError("photo khali ya bahut badi hai")
+                    raise ValueError("the image is empty or too large")
                 await bot.user.edit(avatar=raw)
-                notes.append("ok: bot ki photo badal gayi")
+                notes.append("ok: bot avatar updated")
             except Exception as ex:
-                notes.append("galti: photo nahi badli. " + _dmsg(ex))
+                notes.append("error: avatar was not changed. " + _dmsg(ex))
         if "nick" in d and d.get("guild_id"):
             try:
                 g = bot.get_guild(int(d["guild_id"]))
                 if g is None:
-                    raise ValueError("server nahi mila")
+                    raise ValueError("server not found")
                 await g.me.edit(nick=(d.get("nick") or "").strip()[:32] or None)
-                notes.append("ok: nickname badal gaya")
+                notes.append("ok: nickname updated")
             except Exception as ex:
-                notes.append("galti: nickname nahi badla (Change Nickname permission chahiye). " + _dmsg(ex))
+                notes.append("error: nickname was not changed (the bot needs the Change Nickname permission). " + _dmsg(ex))
         return web.json_response({"notes": notes, "state": state_payload()})
 
     async def api_feature(request):
         d = await request.json()
         fid = d.get("id")
         if fid not in botcfg.FEATURES:
-            return web.json_response({"error": "ye feature nahi mila"}, status=400)
+            return web.json_response({"error": "unknown feature"}, status=400)
         botcfg.CFG["features"][fid] = bool(d.get("on"))
         botcfg.save()
         return web.json_response(state_payload())
@@ -627,26 +630,26 @@ def add_routes(app: web.Application, bot, flush_backup=None):
         token = os.environ.get("GITHUB_TOKEN", "").strip()
         if not repo or not token:
             return web.json_response(
-                {"error": "Render Environment mein GITHUB_TOKEN aur GITHUB_REPO set karo"}, status=400)
+                {"error": "Set GITHUB_TOKEN and GITHUB_REPO in the Render environment"}, status=400)
         files = {}
         for f in (d.get("files") or [])[:6]:
             name = os.path.basename(str(f.get("name", "")))
             if name not in ALLOWED_FILES:
                 return web.json_response(
-                    {"error": f"{name} allowed nahi. Sirf: " + ", ".join(sorted(ALLOWED_FILES))}, status=400)
+                    {"error": f"{name} is not allowed. Allowed files: " + ", ".join(sorted(ALLOWED_FILES))}, status=400)
             raw = base64.b64decode(f.get("b64", ""))
             if not raw or len(raw) > 2_000_000:
-                return web.json_response({"error": f"{name} khali ya bahut badi hai"}, status=400)
+                return web.json_response({"error": f"{name} is empty or too large"}, status=400)
             if name.endswith(".py"):
                 try:
                     compile(raw.decode("utf-8"), name, "exec")
                 except (SyntaxError, UnicodeDecodeError) as ex:
                     line = getattr(ex, "lineno", "?")
                     return web.json_response(
-                        {"error": f"{name} mein galti (line {line}). Upload roka, bot safe hai."}, status=400)
+                        {"error": f"{name} has a syntax error (line {line}). Upload cancelled, the bot is safe."}, status=400)
             files[name] = raw
         if not files:
-            return web.json_response({"error": "koi file nahi mili"}, status=400)
+            return web.json_response({"error": "no file received"}, status=400)
         if flush_backup:
             try:
                 await flush_backup()
@@ -659,7 +662,7 @@ def add_routes(app: web.Application, bot, flush_backup=None):
         d = await request.json()
         text = (d.get("text") or "").strip()[:800]
         if not text:
-            return web.json_response({"error": "kuch likho to"}, status=400)
+            return web.json_response({"error": "please enter some text"}, status=400)
         async with lock:
             out = await deliver(text, bool(d.get("app")))
         out["reply"] = text
@@ -669,7 +672,7 @@ def add_routes(app: web.Application, bot, flush_backup=None):
         d = await request.json()
         text = (d.get("text") or "").strip()[:1000]
         if not text:
-            return web.json_response({"error": "kuch likho to"}, status=400)
+            return web.json_response({"error": "please enter some text"}, status=400)
         async with lock:
             reply = await asyncio.to_thread(gemini_call, [{"text": text}])
             remember(text, reply)
@@ -680,7 +683,7 @@ def add_routes(app: web.Application, bot, flush_backup=None):
     async def api_talk(request):
         data = await request.read()
         if len(data) < 1500:
-            return web.json_response({"error": "awaaz bahut chhoti thi, dobara bolo"}, status=400)
+            return web.json_response({"error": "the recording was too short, please try again"}, status=400)
         mime = request.headers.get("Content-Type", "")
         want_app = request.query.get("app") == "1"
         async with lock:
@@ -693,12 +696,65 @@ def add_routes(app: web.Application, bot, flush_backup=None):
             heard, reply = parse_heard_reply(raw)
             if not reply:
                 return web.json_response(
-                    {"error": "kuch samajh nahi aaya, dobara bolo", "heard": heard}, status=422)
-            remember(heard or "(awaaz)", reply)
+                    {"error": "could not understand the audio, please try again", "heard": heard}, status=422)
+            remember(heard or "(audio)", reply)
             out = await deliver(reply, want_app)
         out["heard"] = heard
         out["reply"] = reply
         return web.json_response(out)
+
+    async def api_members(request):
+        """Search members of a server by name, for @mentions in the Send tab."""
+        try:
+            g = bot.get_guild(int(request.query.get("guild_id", "0")))
+        except Exception:
+            g = None
+        if g is None:
+            return web.json_response({"error": "server not found"}, status=400)
+        q = (request.query.get("q") or "").strip().lstrip("@")[:32]
+        found = []
+        try:
+            if q:
+                found = await g.query_members(query=q, limit=8)
+            else:
+                found = list(g.members)[:8]
+        except Exception:
+            found = [m for m in g.members if q.lower() in (m.display_name + m.name).lower()][:8]
+        items = [{"id": str(m.id), "name": m.display_name, "user": m.name, "bot": m.bot} for m in found]
+        roles = [{"id": str(r.id), "name": r.name} for r in g.roles
+                 if not r.is_default() and q.lower() in r.name.lower()][:5]
+        return web.json_response({"members": items, "roles": roles})
+
+    async def api_sendmsg(request):
+        """Send a message / files to any text channel as the bot."""
+        d = await request.json()
+        try:
+            cid = int(d.get("channel_id", 0))
+        except Exception:
+            cid = 0
+        ch = bot.get_channel(cid)
+        if ch is None or not hasattr(ch, "send") or isinstance(ch, discord.VoiceChannel):
+            return web.json_response({"error": "channel not found"}, status=400)
+        text = (d.get("text") or "").strip()[:2000]
+        files = []
+        for i, f in enumerate((d.get("files") or [])[:10]):
+            try:
+                raw = base64.b64decode(f.get("b64", ""))
+            except Exception:
+                return web.json_response({"error": "could not read the file"}, status=400)
+            if not raw or len(raw) > 24 * 1024 * 1024:
+                return web.json_response({"error": "the file is empty or larger than 24 MB"}, status=400)
+            name = os.path.basename(str(f.get("name") or f"file{i}")) or f"file{i}"
+            files.append(discord.File(io.BytesIO(raw), filename=name))
+        if not text and not files:
+            return web.json_response({"error": "enter a message or choose a file"}, status=400)
+        try:
+            await ch.send(content=text or None, files=files or None,
+                          allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False))
+        except discord.Forbidden:
+            return web.json_response(
+                {"error": "the bot does not have permission to send messages in that channel"}, status=403)
+        return web.json_response({"ok": True, "channel": ch.name})
 
     async def api_logs(request):
         try:
@@ -765,14 +821,16 @@ def add_routes(app: web.Application, bot, flush_backup=None):
     app.router.add_post("/api/restart", guarded(api_restart))
     app.router.add_post("/api/deploy", guarded(api_deploy))
     app.router.add_post("/api/say", guarded(api_say))
+    app.router.add_post("/api/sendmsg", guarded(api_sendmsg))
+    app.router.add_get("/api/members", guarded(api_members))
     app.router.add_post("/api/chat", guarded(api_chat))
     app.router.add_post("/api/talk", guarded(api_talk))
-    print("PANEL: /panel route chalu", flush=True)
+    print("PANEL: /panel route enabled", flush=True)
 
 
 # ---------------------------------------------------------------- page
 HTML = r"""<!doctype html>
-<html lang="hi">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -890,6 +948,10 @@ input[type=file]::file-selector-button{font:inherit;color:var(--text);background
 .m.you{background:rgba(6,10,20,.7);border:1px solid var(--line)}
 .m.bot{background:rgba(77,225,255,.08);border:1px solid rgba(77,225,255,.28)}
 .empty{color:var(--dim);font-size:14px}
+#mlist{background:rgba(6,10,20,.95);border:1px solid var(--line2);border-radius:12px;overflow:hidden}
+#mlist div{padding:10px 13px;border-top:1px solid var(--line);cursor:pointer;font-size:15px}
+#mlist div:first-child{border-top:0}
+#mlist div small{color:var(--dim);font:12px var(--mono);margin-left:8px}
 
 /* identity */
 .avrow{display:flex;gap:14px;align-items:center}
@@ -899,7 +961,7 @@ input[type=file]::file-selector-button{font:inherit;color:var(--text);background
 /* tabbar */
 nav{position:fixed;left:0;right:0;bottom:0;z-index:20;padding:8px 10px calc(8px + env(safe-area-inset-bottom));
   background:rgba(7,11,20,.82);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-top:1px solid var(--line)}
-nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(5,1fr);gap:4px}
+nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(6,1fr);gap:4px}
 .tab{position:relative;background:none;border:0;color:var(--dim);font:12px var(--mono);padding:8px 0 4px;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px}
 .tab svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .tab.on{color:var(--cyan)}
@@ -931,13 +993,13 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
   <div class="hero">
     <div class="orb"><div class="ring"></div><div class="ring r2"></div><img src="icon-192.png" alt=""></div>
     <div class="bname">Bot Control</div>
-    <div class="bsub">password se kholo</div>
+    <div class="bsub">Sign in with your password</div>
   </div>
   <div class="card">
-    <div id="srvbox"><input id="srv" type="text" placeholder="Server link: https://xxxx.onrender.com" autocapitalize="off" autocomplete="off" spellcheck="false"><div class="gap"></div></div>
+    <div id="srvbox"><input id="srv" type="text" placeholder="Server URL: https://xxxx.onrender.com" autocapitalize="off" autocomplete="off" spellcheck="false"><div class="gap"></div></div>
     <input id="pw" type="password" placeholder="PANEL_PASSWORD" autocomplete="current-password">
     <div class="gap"></div>
-    <button class="btn primary block" id="pwgo">Kholo</button>
+    <button class="btn primary block" id="pwgo">Open</button>
     <div id="loginmsg"></div>
   </div>
 </div>
@@ -954,7 +1016,7 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
 
   <div class="stats">
     <div class="stat"><b id="sping">-</b><span>ping</span></div>
-    <div class="stat"><b id="supt">-</b><span>chal raha</span></div>
+    <div class="stat"><b id="supt">-</b><span>uptime</span></div>
     <div class="stat"><b id="ssrv">-</b><span>servers</span></div>
   </div>
 
@@ -963,7 +1025,7 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
       <div><div class="t">Maintenance</div><div class="s" id="mstate">...</div></div>
       <label class="sw amber"><input type="checkbox" id="mquick"><i></i></label>
     </div>
-    <div class="note" style="margin-top:0">Timer aur message Control tab mein set hote hain.</div>
+    <div class="note" style="margin-top:0">Timer and message are set in the Control tab.</div>
   </div>
 
   <div class="card">
@@ -975,7 +1037,7 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
     <h2>voice</h2>
     <div id="vqtxt" style="margin-bottom:10px">...</div>
     <div class="row">
-      <button class="btn" data-go="voice">Voice kholo</button>
+      <button class="btn" data-go="voice">Open voice</button>
       <button class="btn danger" id="hleave">Leave</button>
     </div>
   </div>
@@ -997,37 +1059,37 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
   </div>
 
   <div class="card">
-    <h2>bolo, AI jawab dega</h2>
+    <h2>speak, the AI replies</h2>
     <div class="micbox">
-      <button id="mic">Bolo</button>
-      <div id="hint">Dabao, bolo, phir dobara dabao</div>
+      <button id="mic">Speak</button>
+      <div id="hint">Tap, speak, then tap again</div>
     </div>
     <div class="line" style="margin-top:8px">
-      <div class="t">App mein bhi jawab sunao</div>
+      <div class="t">Also play the reply in this app</div>
       <label class="sw"><input type="checkbox" id="appplay"><i></i></label>
     </div>
   </div>
 
   <div class="card">
-    <h2>likh ke</h2>
-    <input id="txt" type="text" placeholder="Kuch likho">
+    <h2>type instead</h2>
+    <input id="txt" type="text" placeholder="Type something">
     <div class="gap"></div>
     <div class="row">
-      <button class="btn primary" id="chat">AI se pucho</button>
-      <button class="btn" id="say">Bot ye bole</button>
+      <button class="btn primary" id="chat">Ask the AI</button>
+      <button class="btn" id="say">Make the bot say it</button>
     </div>
     <div class="gap"></div>
-    <button class="btn danger block" id="stop">Bolna rok do</button>
+    <button class="btn danger block" id="stop">Stop speaking</button>
   </div>
 
   <div class="card">
-    <h2>baat-cheet</h2>
-    <div id="log"><div class="empty" id="logempty">Abhi kuch nahi.</div></div>
+    <h2>conversation</h2>
+    <div id="log"><div class="empty" id="logempty">Nothing yet.</div></div>
   </div>
 
   <div class="card">
-    <h2>awaaz aur AI ka andaaz</h2>
-    <label class="f" for="vsel" style="margin-top:0">Bot ki awaaz</label>
+    <h2>voice and AI style</h2>
+    <label class="f" for="vsel" style="margin-top:0">Bot voice</label>
     <select id="vsel"></select>
     <label class="f" for="persona">Persona</label>
     <textarea id="persona"></textarea>
@@ -1037,7 +1099,26 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
       <button class="btn" id="reset">Default</button>
     </div>
     <div class="gap"></div>
-    <button class="btn block" id="clear">AI ki yaad saaf karo</button>
+    <button class="btn block" id="clear">Clear AI memory</button>
+  </div>
+</main>
+
+<!-- ================= SEND ================= -->
+<main class="view" id="v-send">
+  <div class="card">
+    <h2>send as the bot</h2>
+    <label class="f" for="sg" style="margin-top:0">Server</label>
+    <select id="sg"></select>
+    <label class="f" for="sc">Channel</label>
+    <select id="sc"></select>
+    <label class="f" for="stext">Message (optional)</label>
+    <textarea id="stext" placeholder="What the bot should send. Type @ to mention someone"></textarea>
+    <div id="mlist" style="display:none;margin-top:6px"></div>
+    <label class="f" for="sfiles">Photo / video</label>
+    <input id="sfiles" type="file" accept="image/*,video/*" multiple>
+    <div class="gap"></div>
+    <button class="btn primary block" id="sgo">Send as bot</button>
+    <div class="note">This is sent under the bot's name. The bot needs the Send Messages and Attach Files permissions in that channel. Up to 24 MB per send.</div>
   </div>
 </main>
 
@@ -1045,14 +1126,14 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
 <main class="view" id="v-control">
   <div class="card amber" id="mcard2">
     <h2>maintenance</h2>
-    <label class="f" for="mmin" style="margin-top:0">Kitni der (minute). Khali = jab tak khud band na karo</label>
-    <input id="mmin" type="number" inputmode="numeric" min="1" placeholder="jaise 30">
-    <label class="f" for="mmsg">Users ko dikhne wala message</label>
+    <label class="f" for="mmin" style="margin-top:0">Duration in minutes (leave empty to keep it on until you turn it off)</label>
+    <input id="mmin" type="number" inputmode="numeric" min="1" placeholder="e.g. 30">
+    <label class="f" for="mmsg">Message shown to users</label>
     <input id="mmsg" type="text">
     <div class="gap"></div>
     <div class="row">
       <button class="btn danger" id="mon">Maintenance ON</button>
-      <button class="btn primary" id="moff">OFF karo</button>
+      <button class="btn primary" id="moff">Maintenance OFF</button>
     </div>
   </div>
 
@@ -1065,28 +1146,28 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
 <!-- ================= IDENTITY ================= -->
 <main class="view" id="v-identity">
   <div class="card">
-    <h2>bot ki pehchaan</h2>
+    <h2>bot identity</h2>
     <div class="avrow">
       <img id="avprev" alt="">
       <div style="flex:1">
-        <label class="f" style="margin:0 0 5px">Nayi photo</label>
+        <label class="f" style="margin:0 0 5px">New avatar</label>
         <input id="avfile" type="file" accept="image/*">
       </div>
     </div>
-    <label class="f" for="bnameIn">Bot ka naam</label>
+    <label class="f" for="bnameIn">Bot name</label>
     <input id="bnameIn" type="text" maxlength="32">
-    <label class="f" for="nickg">Server nickname (sirf us server mein)</label>
+    <label class="f" for="nickg">Server nickname (that server only)</label>
     <select id="nickg"></select>
     <div class="gap"></div>
-    <input id="nickIn" type="text" maxlength="32" placeholder="Nickname (khali = hata do)">
+    <input id="nickIn" type="text" maxlength="32" placeholder="Nickname (empty = remove)">
     <div class="gap"></div>
     <button class="btn primary block" id="saveid">Save identity</button>
-    <div class="note">Discord naam aur photo kuch baar hi badalne deta hai (lagbhag 2 baar ek ghante mein). Nickname par ye limit nahi.</div>
+    <div class="note">Discord limits how often a name or avatar can change (roughly twice per hour). Nicknames have no such limit.</div>
   </div>
 
   <div class="card">
     <h2>status</h2>
-    <label class="f" for="stsel" style="margin-top:0">Dikhne wala status</label>
+    <label class="f" for="stsel" style="margin-top:0">Visible status</label>
     <select id="stsel">
       <option value="online">Online</option>
       <option value="idle">Idle</option>
@@ -1100,10 +1181,10 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
       <option value="watching">Watching</option>
     </select>
     <div class="gap"></div>
-    <input id="acttext" type="text" maxlength="60" placeholder="jaise: gaane sun raha hoon (khali = kuch nahi)">
+    <input id="acttext" type="text" maxlength="60" placeholder="e.g. music (empty = nothing)">
     <div class="gap"></div>
-    <button class="btn primary block" id="savepres">Status lagao</button>
-    <div class="note">Maintenance ON ho to status apne aap Do Not Disturb + Maintenance dikhega.</div>
+    <button class="btn primary block" id="savepres">Apply status</button>
+    <div class="note">While maintenance is ON, the status automatically shows Do Not Disturb + Maintenance.</div>
   </div>
 </main>
 
@@ -1112,33 +1193,33 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
   <div class="card">
     <h2>bot</h2>
     <div class="m you" id="upt" style="margin-bottom:10px">...</div>
-    <button class="btn danger block" id="restart">Bot restart karo</button>
+    <button class="btn danger block" id="restart">Restart bot</button>
   </div>
 
   <div class="card">
-    <h2>code update (GitHub ke bina)</h2>
+    <h2>code update</h2>
     <div class="note" id="ghhint" style="margin:0 0 10px"></div>
     <input id="files" type="file" multiple>
     <div class="gap"></div>
-    <button class="btn primary block" id="deploy">Upload karo aur deploy karo</button>
+    <button class="btn primary block" id="deploy">Upload and deploy</button>
   </div>
 
   <div class="card">
-    <h2>live logs (Render jaise)</h2>
+    <h2>live logs</h2>
     <div class="row" style="margin-bottom:10px">
       <button class="btn" id="logpause">Pause</button>
-      <button class="btn" id="logclear">Saaf</button>
+      <button class="btn" id="logclear">Clear</button>
       <button class="btn" id="logcopy">Copy</button>
     </div>
-    <input id="logfilter" type="text" placeholder="filter: jaise error, PANEL, DBG (khali = sab)">
+    <input id="logfilter" type="text" placeholder="filter: e.g. error, PANEL, DBG (empty = all)">
     <div class="gap"></div>
-    <div id="logbox">logs aa rahe hain...</div>
-    <div class="note" id="loginfo">Pichle 1500 lines yaad rehti hain. Bot restart hone par purani lines chali jaati hain.</div>
+    <div id="logbox">loading logs...</div>
+    <div class="note" id="loginfo">The last 1500 lines are kept. Older lines are lost when the bot restarts.</div>
   </div>
 
   <div class="card flat">
     <h2>session</h2>
-    <button class="btn block" id="logout">Password bhulao (logout)</button>
+    <button class="btn block" id="logout">Log out</button>
   </div>
 </main>
 
@@ -1148,6 +1229,7 @@ nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(
 <nav id="tabs" style="display:none"><div class="in">
   <button class="tab on" data-t="home"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Home</button>
   <button class="tab" data-t="voice"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>Voice</button>
+  <button class="tab" data-t="send"><svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-3-7z"/></svg>Send</button>
   <button class="tab" data-t="control"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>Control</button>
   <button class="tab" data-t="identity"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>Identity</button>
   <button class="tab" data-t="system"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>System</button>
@@ -1179,6 +1261,56 @@ function fmtUp(s){
 }
 function setVal(id,v){const el=$(id);if(el&&document.activeElement!==el)el.value=v==null?'':v}
 
+/* ---------- send as bot ---------- */
+function fillSendCh(){
+  const g=(S.guilds||[]).find(x=>x.id===$('sg').value);
+  $('sc').innerHTML=g?(g.text_channels||[]).map(c=>`<option value="${c.id}"># ${esc(c.name)}</option>`).join(''):'';
+}
+$('sg').onchange=fillSendCh;
+$('sgo').onclick=()=>run($('sgo'),async()=>{
+  const cid=$('sc').value;if(!cid){toast('Choose a channel','err');return}
+  const text=$('stext').value.trim();
+  const fs=[...$('sfiles').files];
+  if(!text&&!fs.length){toast('Enter a message or choose a file','err');return}
+  const arr=await Promise.all(fs.map(f=>new Promise((res,rej)=>{
+    const r=new FileReader();r.onload=()=>res({name:f.name,b64:String(r.result).split(',')[1]});r.onerror=rej;r.readAsDataURL(f)
+  })));
+  const j=await post('/api/sendmsg',{channel_id:cid,text,files:arr});
+  $('stext').value='';$('sfiles').value='';
+  toast('Sent to #'+j.channel,'ok');
+});
+
+/* ---------- @mention autocomplete ---------- */
+let _mt=null;
+function closeM(){$('mlist').style.display='none';$('mlist').innerHTML=''}
+$('stext').addEventListener('input',()=>{
+  const ta=$('stext'), pos=ta.selectionStart;
+  const m=ta.value.slice(0,pos).match(/@([^\s@]{0,32})$/);
+  clearTimeout(_mt);
+  if(!m||!$('sg').value){closeM();return}
+  _mt=setTimeout(async()=>{
+    try{
+      const j=await api('/api/members?guild_id='+encodeURIComponent($('sg').value)+'&q='+encodeURIComponent(m[1]));
+      const rows=[...j.members.map(x=>({tag:'<@'+x.id+'>',label:x.name,sub:x.user})),
+                  ...j.roles.map(x=>({tag:'<@&'+x.id+'>',label:x.name,sub:'role'}))];
+      const box=$('mlist');
+      if(!rows.length){closeM();return}
+      box.innerHTML=rows.map((r,i)=>`<div data-i="${i}">@${esc(r.label)}<small>${esc(r.sub)}</small></div>`).join('');
+      box.style.display='block';
+      box.onclick=e=>{
+        const d=e.target.closest('[data-i]');if(!d)return;
+        const r=rows[+d.dataset.i];
+        const v=ta.value, p=ta.selectionStart;
+        const before=v.slice(0,p).replace(/@([^\s@]{0,32})$/,r.tag+' ');
+        ta.value=before+v.slice(p);
+        ta.focus();ta.selectionStart=ta.selectionEnd=before.length;
+        closeM();
+      };
+    }catch(e){closeM()}
+  },250);
+});
+$('sg').addEventListener('change',closeM);
+
 /* ---------- tabs ---------- */
 function go(name){
   document.querySelectorAll('.view').forEach(v=>v.classList.toggle('on',v.id==='v-'+name));
@@ -1199,7 +1331,7 @@ function showLogin(msg){
 async function api(path,opts={}){
   const r=await fetch(API+path,{...opts,headers:{'X-Key':KEY,...(opts.headers||{})}});
   const j=await r.json().catch(()=>({}));
-  if(r.status===401){showLogin('Password galat hai');throw new Error('password galat')}
+  if(r.status===401){showLogin('Wrong password');throw new Error('wrong password')}
   if(!r.ok){const e=new Error(j.error||('error '+r.status));e.data=j;throw e}
   return j;
 }
@@ -1229,7 +1361,7 @@ function render(s){
   $('avprev').src=pendingAvatar?('data:image/png;base64,'+pendingAvatar):(s.avatar||'icon-192.png');
   $('bname').textContent=s.bot_name||'Bot';
   $('orb').className='orb '+(m.active?'maint':c?'live':'idle');
-  $('bsub').textContent=m.active?'maintenance mode':c?`voice mein: ${c.channel}`:'online, voice mein nahi';
+  $('bsub').textContent=m.active?'maintenance mode':c?`in voice: ${c.channel}`:'online, not in a voice channel';
   document.title=(s.bot_name||'Bot')+' Control';
 
   // stats + health
@@ -1241,11 +1373,11 @@ function render(s){
   // maintenance
   $('mquick').checked=m.active;
   $('mcard').classList.toggle('amber',m.active);
-  $('mstate').textContent=m.active?(m.left?`ON, ${Math.ceil(m.left/60)} min baaki`:'ON, haath se band karna hai'):'OFF, bot normal chal raha hai';
+  $('mstate').textContent=m.active?(m.left?`ON, ${Math.ceil(m.left/60)} min left`:'ON until turned off manually'):'OFF, the bot is running normally';
   setVal('mmsg',m.msg);
 
   // voice quick + selects
-  $('vqtxt').textContent=c?`Join hai: ${c.channel} (${c.guild})`:'Bot kisi voice channel mein nahi hai.';
+  $('vqtxt').textContent=c?`Connected to: ${c.channel} (${c.guild})`:'The bot is not in a voice channel.';
   $('hleave').style.display=c?'':'none';
   const gv=$('gsel').value, cv=$('csel').value, nv=$('nickg').value;
   const opts=s.guilds.map(g=>`<option value="${g.id}">${esc(g.name)}</option>`).join('');
@@ -1253,6 +1385,9 @@ function render(s){
   if(c)$('gsel').value=c.guild_id;else if(gv)$('gsel').value=gv;
   if(nv)$('nickg').value=nv;
   fillChannels();
+  { const sv=$('sg').value, scv=$('sc').value;
+    $('sg').innerHTML=opts; if(sv)$('sg').value=sv;
+    fillSendCh(); if(scv)$('sc').value=scv; }
   if(c)$('csel').value=c.channel_id;else if(cv)$('csel').value=cv;
   fillNick();
   $('vsel').innerHTML=s.voices.map(v=>`<option value="${v.id}">${esc(v.name)}</option>`).join('');
@@ -1267,19 +1402,19 @@ function render(s){
   $('stsel').value=s.status;$('acttype').value=s.activity_type;setVal('acttext',s.activity_text);
 
   // system
-  $('upt').textContent=`Chal raha: ${fmtUp(s.uptime)}  |  ping: ${s.latency==null?'-':s.latency+' ms'}`;
-  $('ghhint').textContent=s.github.on?`GitHub jura hai (${s.github.repo}). Allowed: ${s.files.join(', ')}`:'GitHub abhi jura nahi hai. Render Environment mein GITHUB_TOKEN aur GITHUB_REPO daalo.';
+  $('upt').textContent=`Uptime: ${fmtUp(s.uptime)}  |  ping: ${s.latency==null?'-':s.latency+' ms'}`;
+  $('ghhint').textContent=s.github.on?`GitHub connected (${s.github.repo}). Allowed: ${s.files.join(', ')}`:'GitHub is not connected. Set GITHUB_TOKEN and GITHUB_REPO in the Render environment.';
 }
 let _first=true;
 async function refresh(){
   let wake=null;
-  if(_first){_first=false;wake=setTimeout(()=>toast('Server jaag raha hai, 1 minute tak lag sakta hai...'),4000)}
+  if(_first){_first=false;wake=setTimeout(()=>toast('The server is waking up, this can take up to a minute...'),4000)}
   try{render(await api('/api/state'))}
   catch(e){
-    if(e.message==='password galat')return;
+    if(e.message==='wrong password')return;
     const net=/fetch|network|load failed/i.test(e.message);
-    if($('app').style.display==='block'){$('bsub').textContent='server se connection toota (restart ya deploy?)'}
-    else showLogin(net?'Server tak nahi pahunch paya. Link check karo ya 1 minute ruko.':e.message);
+    if($('app').style.display==='block'){$('bsub').textContent='lost connection to the server (restart or deploy?)'}
+    else showLogin(net?'Could not reach the server. Check the URL or wait a minute.':e.message);
   }
   if(wake)clearTimeout(wake);
 }
@@ -1288,7 +1423,7 @@ async function refresh(){
 $('pwgo').onclick=()=>{
   if(!SAME){
     let u=$('srv').value.trim().replace(/\/+$/,'');
-    if(!u){$('loginmsg').textContent='Render ka server link daalo';return}
+    if(!u){$('loginmsg').textContent='Enter your Render server URL';return}
     if(!/^https?:\/\//i.test(u))u='https://'+u;
     API=u;localStorage.setItem('pa',API);
   }
@@ -1300,8 +1435,8 @@ $('logout').onclick=()=>{localStorage.removeItem('pk');KEY='';showLogin('')};
 /* ---------- voice ---------- */
 $('gsel').onchange=fillChannels;
 $('nickg').onchange=()=>{$('nickIn').blur();fillNick()};
-$('join').onclick=()=>run($('join'),async()=>{hint('Join ho raha hai...');render(await post('/api/join',{channel_id:$('csel').value}));hint('');toast('Join ho gaya','ok')});
-const leave=()=>run(null,async()=>{render(await post('/api/leave'));toast('Voice se nikal gaya','ok')});
+$('join').onclick=()=>run($('join'),async()=>{hint('Joining...');render(await post('/api/join',{channel_id:$('csel').value}));hint('');toast('Joined','ok')});
+const leave=()=>run(null,async()=>{render(await post('/api/leave'));toast('Left the voice channel','ok')});
 $('leave').onclick=leave;$('hleave').onclick=leave;
 $('stop').onclick=()=>run($('stop'),()=>post('/api/stop'));
 
@@ -1311,32 +1446,32 @@ function playApp(b64){
 }
 function afterReply(j){
   addLog('bot','AI',j.reply);
-  if(!j.spoken&&S&&!S.connected)toast('Bot voice channel mein nahi hai, Discord par bola nahi.');
+  if(!j.spoken&&S&&!S.connected)toast('The bot is not in a voice channel, so nothing was spoken in Discord.');
   playApp(j.audio);
 }
 $('chat').onclick=()=>run($('chat'),async()=>{
   const t=$('txt').value.trim();if(!t)return;
-  addLog('you','Aap',t);$('txt').value='';
+  addLog('you','You',t);$('txt').value='';
   afterReply(await post('/api/chat',{text:t,app:$('appplay').checked}));refresh();
 });
 $('say').onclick=()=>run($('say'),async()=>{
   const t=$('txt').value.trim();if(!t)return;
-  addLog('you','Bot ko bolwaya',t);$('txt').value='';
+  addLog('you','Said by bot',t);$('txt').value='';
   const j=await post('/api/say',{text:t,app:$('appplay').checked});
-  if(!j.spoken)toast('Bot voice channel mein nahi hai.');
+  if(!j.spoken)toast('The bot is not in a voice channel.');
   playApp(j.audio);
 });
 
 function setMic(state){
   const m=$('mic');m.className=state==='idle'?'':state;
-  m.textContent=state==='rec'?'Rok do':state==='busy'?'soch raha...':'Bolo';
+  m.textContent=state==='rec'?'Stop':state==='busy'?'thinking...':'Speak';
 }
 $('mic').onclick=async()=>{
   if(rec){rec.stop();return}
-  if(!navigator.mediaDevices||!window.MediaRecorder){hint('Ye browser recording nahi karta. Chrome use karo.');return}
+  if(!navigator.mediaDevices||!window.MediaRecorder){hint('This browser cannot record audio. Please use Chrome.');return}
   let stream;
   try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}
-  catch(e){hint('Mic ki permission do.');return}
+  catch(e){hint('Please allow microphone access.');return}
   const types=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg'];
   const mt=types.find(t=>MediaRecorder.isTypeSupported(t))||'';
   const chunks=[];
@@ -1351,21 +1486,21 @@ $('mic').onclick=async()=>{
     try{
       const blob=new Blob(chunks,{type});
       const j=await api('/api/talk?app='+($('appplay').checked?'1':'0'),{method:'POST',headers:{'Content-Type':type},body:blob});
-      addLog('you','Aap (suna)',j.heard||'...');
+      addLog('you','You (heard)',j.heard||'...');
       afterReply(j);refresh();
     }catch(e){
-      if(e.data&&e.data.heard)addLog('you','Aap (suna)',e.data.heard);
+      if(e.data&&e.data.heard)addLog('you','You (heard)',e.data.heard);
       toast(e.message,'err');
     }
     setMic('idle');
   };
-  r.start();setMic('rec');hint('Sun raha hoon... bol ke "Rok do" dabao');
+  r.start();setMic('rec');hint('Listening... tap "Stop" when you are done');
   recTimer=setTimeout(()=>{if(rec)rec.stop()},30000);
 };
 
-$('save').onclick=()=>run($('save'),async()=>{render(await post('/api/settings',{voice:$('vsel').value,persona:$('persona').value}));toast('Save ho gaya','ok')});
+$('save').onclick=()=>run($('save'),async()=>{render(await post('/api/settings',{voice:$('vsel').value,persona:$('persona').value}));toast('Saved','ok')});
 $('reset').onclick=()=>{if(S)$('persona').value=S.default_persona};
-$('clear').onclick=()=>run($('clear'),async()=>{await post('/api/settings',{clear_history:true});toast('AI ki yaad saaf','ok')});
+$('clear').onclick=()=>run($('clear'),async()=>{await post('/api/settings',{clear_history:true});toast('AI memory cleared','ok')});
 
 /* ---------- maintenance + features ---------- */
 async function maint(on){
@@ -1391,8 +1526,8 @@ $('avfile').onchange=async e=>{
     x.drawImage(img,(img.width-sz)/2,(img.height-sz)/2,sz,sz,0,0,512,512);
     pendingAvatar=c.toDataURL('image/png').split(',')[1];
     $('avprev').src='data:image/png;base64,'+pendingAvatar;
-    toast('Photo chuni. "Save identity" dabao.');
-  }catch(err){toast('Photo padh nahi paya','err')}
+    toast('Avatar selected. Tap "Save identity" to apply it.');
+  }catch(err){toast('Could not read the image','err')}
 };
 $('saveid').onclick=()=>run($('saveid'),async()=>{
   const body={};
@@ -1402,32 +1537,32 @@ $('saveid').onclick=()=>run($('saveid'),async()=>{
   const g=(S.guilds||[]).find(x=>x.id===$('nickg').value);
   const nk=$('nickIn').value.trim();
   if(g&&nk!==(g.nick||'')){body.guild_id=g.id;body.nick=nk}
-  if(!Object.keys(body).length){toast('Kuch badla nahi hai');return}
+  if(!Object.keys(body).length){toast('Nothing has changed');return}
   const j=await post('/api/identity',body);
   pendingAvatar=null;$('avfile').value='';
-  (j.notes||[]).forEach(n=>toast(n.replace(/^(ok|galti):\s*/,''),n.startsWith('galti')?'err':'ok'));
+  (j.notes||[]).forEach(n=>toast(n.replace(/^(ok|error):\s*/,''),n.startsWith('error')?'err':'ok'));
   render(j.state);
 });
 $('savepres').onclick=()=>run($('savepres'),async()=>{
   render(await post('/api/presence',{status:$('stsel').value,activity_type:$('acttype').value,activity_text:$('acttext').value}));
-  toast('Status lag gaya','ok');
+  toast('Status applied','ok');
 });
 
 /* ---------- system ---------- */
 $('restart').onclick=()=>{
-  if(!confirm('Bot restart hoga, 1-2 minute offline rahega. Pakka?'))return;
-  run($('restart'),async()=>{await post('/api/restart');toast('Restart ho raha hai, 1-2 minute baad dobara kholo')});
+  if(!confirm('The bot will restart and be offline for 1-2 minutes. Continue?'))return;
+  run($('restart'),async()=>{await post('/api/restart');toast('Restarting, please reopen in 1-2 minutes')});
 };
 $('deploy').onclick=async()=>{
   const fs=[...$('files').files];
-  if(!fs.length){toast('Pehle file chuno');return}
-  if(!confirm(fs.map(f=>f.name).join(', ')+' GitHub par jayengi aur bot naye code se restart hoga. Pakka?'))return;
+  if(!fs.length){toast('Choose a file first');return}
+  if(!confirm(fs.map(f=>f.name).join(', ')+' will be pushed to GitHub and the bot will restart with the new code. Continue?'))return;
   const arr=await Promise.all(fs.map(f=>new Promise((res,rej)=>{
     const r=new FileReader();r.onload=()=>res({name:f.name,b64:String(r.result).split(',')[1]});r.onerror=rej;r.readAsDataURL(f)
   })));
   run($('deploy'),async()=>{
     const j=await post('/api/deploy',{files:arr});
-    toast(`GitHub par gaya (${j.commit}): ${j.files.join(', ')}. Render 2-3 minute mein deploy karega.`,'ok');
+    toast(`Pushed to GitHub (${j.commit}): ${j.files.join(', ')}. Render will deploy in 2-3 minutes.`,'ok');
     $('files').value='';
   });
 };
@@ -1435,7 +1570,7 @@ $('deploy').onclick=async()=>{
 /* ---------- start ---------- */
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
 const h0=(location.hash||'').slice(1);
-if(['home','voice','control','identity','system'].includes(h0))go(h0);
+if(['home','voice','send','control','identity','system'].includes(h0))go(h0);
 if(KEY&&(SAME||API))refresh();else showLogin('');
 setInterval(()=>{if(KEY&&(SAME||API)&&!rec&&document.visibilityState==='visible')refresh()},15000);
 
@@ -1449,7 +1584,7 @@ function drawLogs(stick){
   const q=($('logfilter').value||'').trim().toLowerCase();
   const rows=q?LOGALL.filter(x=>x.m.toLowerCase().includes(q)):LOGALL;
   const b=$('logbox');
-  b.innerHTML=rows.length?rows.map(logLine).join(''):'(koi line nahi)';
+  b.innerHTML=rows.length?rows.map(logLine).join(''):'(no lines)';
   if(stick)b.scrollTop=b.scrollHeight;
 }
 async function pullLogs(){
@@ -1467,14 +1602,14 @@ async function pullLogs(){
     }else if(!LOGALL.length&&LOGSEQ===0){drawLogs(false)}
   }catch(e){}
 }
-$('logpause').onclick=()=>{LOGPAUSED=!LOGPAUSED;$('logpause').textContent=LOGPAUSED?'Chalao':'Pause'};
+$('logpause').onclick=()=>{LOGPAUSED=!LOGPAUSED;$('logpause').textContent=LOGPAUSED?'Resume':'Pause'};
 $('logclear').onclick=()=>{LOGALL=[];drawLogs(false)};
 $('logfilter').oninput=()=>drawLogs(true);
 $('logcopy').onclick=async()=>{
   const q=($('logfilter').value||'').trim().toLowerCase();
   const rows=(q?LOGALL.filter(x=>x.m.toLowerCase().includes(q)):LOGALL).slice(-300);
   const txt=rows.map(x=>x.t+' '+x.m).join('\n');
-  try{await navigator.clipboard.writeText(txt);toast('Copy ho gaya','ok')}catch(e){toast('Copy nahi hua','err')}
+  try{await navigator.clipboard.writeText(txt);toast('Copied','ok')}catch(e){toast('Copy failed','err')}
 };
 setInterval(pullLogs,2500);
 

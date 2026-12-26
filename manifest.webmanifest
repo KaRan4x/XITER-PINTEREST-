@@ -1,7 +1,7 @@
 {
   "name": "Bot Control",
   "short_name": "Bot Control",
-  "description": "Discord bot ka management app",
+  "description": "Discord bot management app",
   "start_url": "https://karan4x.github.io/XITER-PINTEREST-/",
   "scope": "https://karan4x.github.io/XITER-PINTEREST-/",
   "display": "standalone",
